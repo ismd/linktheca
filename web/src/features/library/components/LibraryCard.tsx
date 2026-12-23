@@ -62,9 +62,8 @@ export function LibraryCard({ item }: Props) {
                   )
                 }
                 onError={() => setImageFailed(true)}
-                className={`absolute inset-0 h-full w-full transition-opacity duration-300 ${
-                  fit === "contain" ? "object-contain" : "object-cover"
-                } ${fit ? "opacity-100" : "opacity-0"}`}
+                className={`absolute inset-0 h-full w-full transition-opacity duration-300 ${fit === "contain" ? "object-contain" : "object-cover"
+                  } ${fit ? "opacity-100" : "opacity-0"}`}
               />
               {/* The gradients are dark by design; a real photo may not be, so
                   the reading-time label needs its own footing. */}
@@ -73,13 +72,12 @@ export function LibraryCard({ item }: Props) {
           )}
 
           <div className="absolute top-3 left-3 flex gap-2">
-            <span
-              className={`stamp bg-paper/95 stamp-flat ${
-                isRead ? "text-sage" : "text-vermillion"
-              }`}
-            >
-              {isRead ? "✓ read" : "✦ saved"}
-            </span>
+            {isRead && (
+              <span className="stamp bg-paper/95 stamp-flat text-sage">
+                ✓ read
+              </span>
+            )}
+
             {item.isFavorite && (
               <span
                 aria-label="favorite"
