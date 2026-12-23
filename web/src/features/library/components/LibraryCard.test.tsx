@@ -72,9 +72,9 @@ describe("LibraryCard", () => {
     expect(screen.getByText(/✓ read/i)).toBeInTheDocument();
   });
 
-  it("shows the saved stamp when the item is unread", () => {
+  it("shows no read or saved stamp when the item is unread", () => {
     render(<LibraryCard item={baseItem} />, { wrapper: wrapper() });
-    expect(screen.getByText(/saved/i)).toBeInTheDocument();
+    expect(screen.queryByText(/saved/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/✓ read/i)).not.toBeInTheDocument();
   });
 
