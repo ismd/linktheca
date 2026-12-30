@@ -6,10 +6,10 @@ import type { TopicWithStats } from "../types";
 
 const topic: TopicWithStats = {
   id: 7, userId: 1, name: "Local-first software", description: "CRDTs and beyond",
-  matchThreshold: 0.55, matchCutoff: 0.55, isActive: true, hasEmbedding: true,
+  except: null, isActive: true, checking: false, leftToCheck: null,
   createdAt: new Date("2026-04-01"), updatedAt: new Date("2026-05-01"),
   stats: {
-    newCount: 3, totalCount: 21, sourceCount: 4, lastMatchAt: new Date(),
+    newCount: 3, totalCount: 21, sourceCount: 4, lastMatchAt: new Date(), maybeCount: 0,
     markedRelevant: 0, markedIrrelevant: 0,
   },
 };
@@ -34,5 +34,10 @@ describe("TopicCard", () => {
     r(<TopicCard topic={{ ...topic, stats: { ...topic.stats, newCount: 0 } }} />);
     expect(screen.queryByText("0 new")).toBeNull();
     expect(screen.getByText("—")).toBeInTheDocument();
+  });
+
+  it("says that a new topic is still being checked", () => {
+    r(<TopicCard topic={{ ...topic, checking: true, stats: { ...topic.stats, newCount: 0 } }} />);
+    expect(screen.getByText("checking…")).toBeInTheDocument();
   });
 });

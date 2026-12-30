@@ -71,16 +71,35 @@ func TestLoad_RadarDefaults(t *testing.T) {
 	cfg, err := config.Load()
 	require.NoError(t, err)
 
-	require.Equal(t, "http://localhost:8081", cfg.TEIURL)
-	require.Equal(t, 30*time.Second, cfg.TEITimeout)
-	require.Equal(t, 1024, cfg.EmbeddingDim)
+	require.True(t, cfg.SiteEnabled)
 	require.True(t, cfg.RadarEnabled)
+	require.Equal(t, []string{"all"}, cfg.RadarQueues)
+	require.Equal(t, "http://localhost:8081", cfg.RadarModelsURL)
+	require.Equal(t, 3*time.Minute, cfg.RadarModelsTimeout)
+	require.Equal(t, 1, cfg.RadarModelWorkers)
+	require.True(t, cfg.RadarJudgeEnabled)
 	require.Equal(t, 5*time.Minute, cfg.RadarSchedulerInterval)
 	require.Equal(t, 5, cfg.RadarMaxWorkers)
 	require.Equal(t, 20, cfg.RadarMaxUserFeeds)
 	require.True(t, cfg.RadarFetchContent)
 	require.Equal(t, 3, cfg.RadarFetchWorkers)
-	require.Equal(t, 2, cfg.RadarEmbedWorkers)
 	require.Equal(t, 2*time.Second, cfg.RadarFetchHostInterval)
 	require.Equal(t, 14*24*time.Hour, cfg.RadarContentRetention)
+}
+
+// A worker node has no users, so it needs no secret for their tokens.
+func TestLoad_WorkerNode(t *testing.T) {
+	t.Setenv("LINKTHECA_DB_DSN", "postgres://x:y@localhost:5432/z?sslmode=disable")
+	t.Setenv("LINKTHECA_JWT_SECRET", "")
+	t.Setenv("LINKTHECA_SITE_ENABLED", "false")
+	t.Setenv("LINKTHECA_RADAR_QUEUES", "default,radar_models")
+
+	cfg, err := config.Load()
+	require.NoError(t, err)
+	require.False(t, cfg.SiteEnabled)
+	require.Equal(t, []string{"default", "radar_models"}, cfg.RadarQueues)
+
+	t.Setenv("LINKTHECA_RADAR_ENABLED", "false")
+	_, err = config.Load()
+	require.ErrorContains(t, err, "nothing to run")
 }

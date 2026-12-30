@@ -1,14 +1,7 @@
 import { Link } from "react-router";
 import { relativeFromNow } from "@/features/library/time";
+import { findingSource, findingTitle } from "../finding";
 import type { MatchView } from "../types";
-
-function host(u: string): string {
-  try {
-    return new URL(u).host.replace(/^www\./, "");
-  } catch {
-    return u;
-  }
-}
 
 type Props = {
   match: MatchView;
@@ -17,8 +10,8 @@ type Props = {
 
 export function MatchCard({ match, showTopic = false }: Props) {
   const f = match.finding;
-  const title = f.title ?? host(f.url);
-  const source = f.feedTitle ?? host(f.url);
+  const title = findingTitle(f);
+  const source = findingSource(f);
   const stamp = match.state === "new";
   const when = f.publishedAt ?? f.discoveredAt;
   return (

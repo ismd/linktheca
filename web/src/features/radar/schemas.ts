@@ -16,6 +16,7 @@ export const RawTopicStatsSchema = z.object({
   total_count: z.number().int(),
   source_count: z.number().int(),
   last_match_at: z.string().nullable(),
+  maybe_count: z.number().int(),
   marked_relevant: z.number().int().optional(),
   marked_irrelevant: z.number().int().optional(),
 });
@@ -25,16 +26,16 @@ export const RawTopicSchema = z.object({
   user_id: z.number().int(),
   name: z.string(),
   description: z.string(),
-  match_threshold: z.number(),
-  match_cutoff: z.number().optional(),
+  except: z.string().nullable(),
   is_active: z.boolean(),
-  has_embedding: z.boolean(),
+  checking: z.boolean(),
   created_at: z.string(),
   updated_at: z.string(),
 });
 
 export const RawTopicWithStatsSchema = RawTopicSchema.extend({
   stats: RawTopicStatsSchema,
+  left_to_check: z.number().int().optional(),
 });
 
 export const RawFindingContentSchema = z.object({
@@ -61,7 +62,8 @@ export const RawMatchViewSchema = z.object({
   id: z.number().int(),
   topic_id: z.number().int(),
   topic_name: z.string(),
-  similarity: z.number(),
+  standing: z.enum(["match", "maybe", "hidden"]),
+  confidence: z.number().nullable(),
   state: z.enum(["new", "seen"]),
   matched_at: z.string(),
   verdict: z.enum(["relevant", "irrelevant"]).nullish(),
@@ -83,14 +85,19 @@ export const RawMatchListSchema = z.object({
   total: z.number().int(),
 });
 
-export const RawPreviewMatchSchema = z.object({
-  similarity: z.number(),
+export const RawPreviewRowSchema = z.object({
+  standing: z.enum(["match", "maybe", "no", "excepted", "pending"]),
+  confidence: z.number().nullable(),
+  far: z.boolean(),
+  rejected: z.boolean(),
   finding: RawMatchFindingSchema,
 });
 
 export const RawTopicPreviewSchema = z.object({
-  items: z.array(RawPreviewMatchSchema),
-  threshold: z.number(),
+  status: z.enum(["reading", "checking", "done"]),
+  items: z.array(RawPreviewRowSchema),
+  close: z.number().int(),
+  line: z.number(),
 });
 
 export const RawTopicsListSchema = z.object({
@@ -100,6 +107,7 @@ export const RawTopicsListSchema = z.object({
 export const RawRadarStatusSchema = z.object({
   last_sweep_at: z.string().nullable(),
   max_user_feeds: z.number().int().optional(),
+  preparing: z.number().int().optional(),
 });
 
 export type RawTopic = z.infer<typeof RawTopicSchema>;
@@ -112,10 +120,9 @@ export function mapTopic(raw: RawTopic): Topic {
     userId: raw.user_id,
     name: raw.name,
     description: raw.description,
-    matchThreshold: raw.match_threshold,
-    matchCutoff: raw.match_cutoff ?? raw.match_threshold,
+    except: raw.except,
     isActive: raw.is_active,
-    hasEmbedding: raw.has_embedding,
+    checking: raw.checking,
     createdAt: new Date(raw.created_at),
     updatedAt: new Date(raw.updated_at),
   };
@@ -129,9 +136,11 @@ export function mapTopicWithStats(raw: RawTopicWithStats): TopicWithStats {
       totalCount: raw.stats.total_count,
       sourceCount: raw.stats.source_count,
       lastMatchAt: raw.stats.last_match_at ? new Date(raw.stats.last_match_at) : null,
+      maybeCount: raw.stats.maybe_count,
       markedRelevant: raw.stats.marked_relevant ?? 0,
       markedIrrelevant: raw.stats.marked_irrelevant ?? 0,
     },
+    leftToCheck: raw.left_to_check ?? null,
   };
 }
 
@@ -162,7 +171,8 @@ export function mapMatchView(raw: RawMatchView): MatchView {
     id: raw.id,
     topicId: raw.topic_id,
     topicName: raw.topic_name,
-    similarity: raw.similarity,
+    standing: raw.standing,
+    confidence: raw.confidence,
     state: raw.state,
     matchedAt: new Date(raw.matched_at),
     verdict: raw.verdict ?? null,
@@ -183,11 +193,16 @@ export function mapTopicPreview(
   raw: z.infer<typeof RawTopicPreviewSchema>,
 ): TopicPreview {
   return {
+    status: raw.status,
     items: raw.items.map((i) => ({
-      similarity: i.similarity,
+      standing: i.standing,
+      confidence: i.confidence,
+      far: i.far,
+      rejected: i.rejected,
       finding: mapMatchFinding(i.finding),
     })),
-    threshold: raw.threshold,
+    close: raw.close,
+    line: raw.line,
   };
 }
 
@@ -202,6 +217,7 @@ export function mapRadarStatus(raw: z.infer<typeof RawRadarStatusSchema>): Radar
   return {
     lastSweepAt: raw.last_sweep_at ? new Date(raw.last_sweep_at) : null,
     maxUserFeeds: raw.max_user_feeds ?? null,
+    preparing: raw.preparing ?? 0,
   };
 }
 

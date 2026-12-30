@@ -1,7 +1,6 @@
-// Command radar-sim is a debugging aid for Radar matching: it scores
-// radar_findings against a probe the way the matcher does and prints them
-// ranked, with the plain cosine alongside, so you can see why something did
-// (or did not) match a topic.
+// Command radar-sim is a debugging aid for Radar matching: it ranks findings by
+// how close they are to a topic or to a text, with what the judge says about
+// them, so you can see why something did (or did not) end up in a topic.
 package main
 
 import (
@@ -17,9 +16,9 @@ import (
 	"time"
 
 	"github.com/ismd/linktheca/internal/core/db"
-	"github.com/ismd/linktheca/internal/core/embeddings"
+	"github.com/ismd/linktheca/internal/core/llama"
 	"github.com/ismd/linktheca/internal/radar"
-	"github.com/pgvector/pgvector-go"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type mode string
@@ -33,74 +32,68 @@ const (
 type options struct {
 	mode           mode
 	query          string
+	judge          bool
 	topicID        int64
-	limit          int
-	threshold      *float32
 	subscribedOnly bool
+	limit          int
 }
 
-func newFlagSet(opts *options, threshold *float64) *flag.FlagSet {
+func newFlagSet(opts *options) *flag.FlagSet {
 	fs := flag.NewFlagSet("radar-sim", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
-	fs.StringVar(&opts.query, "q", "", "text to embed via TEI and score against findings")
-	fs.Int64Var(&opts.topicID, "topic", 0, "score findings against the stored embedding of this topic")
-	fs.Bool("topics", false, "list topics with their id, threshold and embedding state")
+	fs.StringVar(&opts.query, "q", "", "describe a topic and rank findings for it")
+	fs.BoolVar(&opts.judge, "judge", false, "with -q: ask the judge about the findings above the cutoff (seconds each)")
+	fs.Int64Var(&opts.topicID, "topic", 0, "rank findings for this topic, as it has learned so far")
 	fs.BoolVar(&opts.subscribedOnly, "subscribed", false, "with -topic: only findings from feeds the topic owner is subscribed to")
+	fs.Bool("topics", false, "list topics with their ids")
 	fs.IntVar(&opts.limit, "limit", 20, "how many findings to print")
-	fs.Float64Var(threshold, "threshold", 0, "draw the cutoff line at this score (default: the topic's cutoff)")
 
 	return fs
 }
 
 // usage documents the modes; the flag descriptions come from newFlagSet.
 func usage(w io.Writer) {
-	fmt.Fprint(w, `radar-sim — rank radar_findings by match score.
+	fmt.Fprint(w, `radar-sim — rank Radar findings for a topic.
 
 Usage:
-  radar-sim -q "<text>" [-limit N] [-threshold X]   probe with freshly embedded text
-  radar-sim -topic <id> [-subscribed] [-limit N]    probe with a topic's stored embedding
-  radar-sim -topics                                 list topics and their ids
+  radar-sim -topics                                list topics and their ids
+  radar-sim -topic <id> [-subscribed] [-limit N]   rank findings for a topic
+  radar-sim -q "<text>" [-judge] [-limit N]        rank findings for a new text
+
+It only reads the database. -q asks the models server.
 
 Environment:
-  LINKTHECA_DB_DSN       required
-  LINKTHECA_TEI_URL      default http://localhost:8081 (only used by -q)
-  LINKTHECA_TEI_TIMEOUT  default 30s
+  LINKTHECA_DB_DSN                required
+  LINKTHECA_RADAR_MODELS_URL      default http://localhost:8081
+  LINKTHECA_RADAR_MODELS_TIMEOUT  default 3m
 
 Flags:
 `)
 
-	var (
-		opts      options
-		threshold float64
-	)
-	fs := newFlagSet(&opts, &threshold)
+	fs := newFlagSet(&options{})
 	fs.SetOutput(w)
 	fs.PrintDefaults()
 
-	fmt.Fprint(w, `
-Topics are embedded from their description alone. Findings are embedded as
-"Title\n<article text>" when Radar downloaded the page (src "page") and as
-"Title\nSummary" from the feed when it did not (src "feed"); the model reads
-about the first thousand tokens. A page pruned after the retention period
-shows as "feed" even though the finding was embedded from it.
+	fmt.Fprintf(w, `
+"score" says how close a finding is to the topic. From %.2f on the judge reads
+it. "judge" is how sure the judge is that it is about the topic, "except" that
+it is about what the topic leaves out: from 50%% on it is hidden.
 
-"score" is what the matcher compares with the topic's cutoff: the mean of the
-topic's similarity to the finding's text and to its title, minus the same for
-an average topic (see radar.Reference). A topic that learned from the user's
-marks scores with its moved vector and offset, and its cutoff may sit above
-match_threshold (see radar.LearnTopic). "cos" is the plain similarity of the
-topic's description and the text, for comparison. Findings embedded before
-match vectors existed are left out until the server has filled theirs in.
-`)
+"standing" is where the finding ended up: match, maybe or hidden, with the mark
+the user gave it. A finding the judge read and rejected has none.
+
+"found" is the day Radar found it. A topic looks 90 days back, and of what is
+older than the retention period (14 days) it only reads the closest articles.
+
+"src" is what the models saw: the downloaded page, or the feed's summary when
+there was none.
+`, radar.ReadCutoff)
 }
 
 func parseArgs(args []string) (*options, error) {
-	var (
-		opts      options
-		threshold float64
-	)
-	fs := newFlagSet(&opts, &threshold)
+	var opts options
+	fs := newFlagSet(&opts)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -126,24 +119,16 @@ func parseArgs(args []string) (*options, error) {
 		}
 		opts.mode = m.mode
 	}
-	if opts.mode == "" {
+
+	switch {
+	case opts.mode == "":
 		return nil, errors.New("nothing to do: pass -q <text>, -topic <id> or -topics")
-	}
-
-	if opts.subscribedOnly && opts.mode != modeTopic {
+	case opts.subscribedOnly && opts.mode != modeTopic:
 		return nil, errors.New("-subscribed only makes sense with -topic")
-	}
-
-	if opts.limit < 1 {
+	case opts.judge && opts.mode != modeQuery:
+		return nil, errors.New("-judge only makes sense with -q")
+	case opts.limit < 1:
 		return nil, fmt.Errorf("limit must be positive, got %d", opts.limit)
-	}
-
-	if given["threshold"] {
-		if threshold < 0 || threshold > 1 {
-			return nil, fmt.Errorf("threshold must be within [0, 1], got %v", threshold)
-		}
-		t := float32(threshold)
-		opts.threshold = &t
 	}
 
 	return &opts, nil
@@ -152,60 +137,70 @@ func parseArgs(args []string) (*options, error) {
 // titleWidth caps the printed title so rows stay on one terminal line.
 const titleWidth = 70
 
-// scoredFinding is a radar_findings row with its match score against the
-// probe and the plain cosine of probe and text.
+// scoredFinding is a finding with its score and, for a stored topic, what came
+// of it.
 type scoredFinding struct {
 	ID    int64
 	Title *string
-	URL   string
-	Score float32
-	Cos   float32
-	// HasPage tells whether the downloaded article is stored, i.e. whether
-	// the finding was embedded from the page or from the feed's summary.
+	Found time.Time
+	// HasPage tells whether the downloaded article is stored.
 	HasPage bool
+	Score   float32
+
+	// Margin and ExceptMargin are the judge's answers, nil without one.
+	Margin       *float32
+	ExceptMargin *float32
+	Standing     string
+	Verdict      string
 }
 
-// renderScores prints rows (already sorted by score, descending) and, when
-// threshold is set, a cutoff line where the score drops below it.
-func renderScores(w io.Writer, rows []scoredFinding, threshold *float32) {
-	if len(rows) == 0 {
-		fmt.Fprintln(w, "no findings with embeddings — is the embed job running?")
-		return
-	}
-
-	fmt.Fprintf(w, "%8s  %6s  %6s  %4s  %s\n", "score", "cos", "id", "src", "title")
-
-	cutDrawn := threshold == nil
-	for _, r := range rows {
-		if !cutDrawn && r.Score < *threshold {
-			fmt.Fprintf(w, "%s threshold %.4f %s\n",
-				strings.Repeat("─", 8), *threshold, strings.Repeat("─", 40))
-			cutDrawn = true
-		}
-		fmt.Fprintf(w, "%8.4f  %6.4f  %6d  %4s  %s\n",
-			r.Score, r.Cos, r.ID, textSource(r.HasPage), displayTitle(r.Title))
-	}
+// table prints findings, best first, and draws a line where the judge stops
+// reading.
+type table struct {
+	w     io.Writer
+	rows  int
+	lined bool
 }
 
-// renderTopics prints the topic inventory used to pick an id for -topic.
-func renderTopics(w io.Writer, topics []topicRow) {
-	if len(topics) == 0 {
-		fmt.Fprintln(w, "no topics")
-		return
+func (t *table) print(r scoredFinding) {
+	if t.rows == 0 {
+		fmt.Fprintf(t.w, "%7s  %5s  %6s  %-8s  %-10s  %6s  %4s  %s\n",
+			"score", "judge", "except", "standing", "found", "id", "src", "title")
+	}
+	if !t.lined && r.Score < radar.ReadCutoff {
+		fmt.Fprintf(t.w, "%s not read below %.2f %s\n", strings.Repeat("─", 8), radar.ReadCutoff, strings.Repeat("─", 40))
+		t.lined = true
+	}
+	t.rows++
+
+	fmt.Fprintf(t.w, "%7.4f  %5s  %6s  %-8s  %-10s  %6d  %4s  %s\n",
+		r.Score, percent(r.Margin), percent(r.ExceptMargin), standing(r),
+		r.Found.Format(time.DateOnly), r.ID, textSource(r.HasPage), displayTitle(r.Title))
+}
+
+// percent shows a margin as the probability it stands for.
+func percent(margin *float32) string {
+	if margin == nil {
+		return "–"
 	}
 
-	fmt.Fprintf(w, "%6s  %10s  %7s  %-30s  %s\n", "id", "threshold", "cutoff", "name", "owner")
-	for _, t := range topics {
-		notes := ""
-		if !t.HasEmbedding {
-			notes += "  [no embedding]"
-		}
-		if !t.IsActive {
-			notes += "  [inactive]"
-		}
-		fmt.Fprintf(w, "%6d  %10.4f  %7.4f  %-30s  %s%s\n",
-			t.ID, t.MatchThreshold, t.MatchCutoff, displayTitle(&t.Name), t.OwnerEmail, notes)
+	return fmt.Sprintf("%.0f%%", 100*radar.Confidence(*margin))
+}
+
+func standing(r scoredFinding) string {
+	s := r.Standing
+	if s == "" {
+		s = "–"
 	}
+
+	switch r.Verdict {
+	case radar.VerdictRelevant:
+		s += " ✓"
+	case radar.VerdictIrrelevant:
+		s += " ✗"
+	}
+
+	return s
 }
 
 func textSource(hasPage bool) string {
@@ -231,6 +226,30 @@ func displayTitle(t *string) string {
 	return s
 }
 
+// renderTopics prints the topics to pick an id for -topic from. "from" is how
+// sure the judge must be for a topic to show a finding.
+func renderTopics(w io.Writer, topics []topicRow) {
+	if len(topics) == 0 {
+		fmt.Fprintln(w, "no topics")
+		return
+	}
+
+	fmt.Fprintf(w, "%6s  %5s  %5s  %5s  %-30s  %s\n", "id", "from", "match", "maybe", "name", "owner")
+	for _, t := range topics {
+		notes := ""
+		if !t.HasVector {
+			notes += "  [no vector yet]"
+		}
+		if !t.IsActive {
+			notes += "  [inactive]"
+		} else if !t.Checked {
+			notes += "  [reading stored articles]"
+		}
+		fmt.Fprintf(w, "%6d  %5s  %5d  %5d  %-30s  %s%s\n",
+			t.ID, percent(&t.Line), t.Matches, t.Maybes, displayTitle(&t.Name), t.OwnerEmail, notes)
+	}
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -242,8 +261,7 @@ func main() {
 }
 
 // run reads its connection settings straight from the environment instead of
-// config.Load(): this tool only reads the database and TEI, and demanding a
-// JWT secret to print similarity scores would be pure friction.
+// config.Load(): demanding a JWT secret to print scores would be pure friction.
 func run(ctx context.Context, args []string, out io.Writer) error {
 	opts, err := parseArgs(args)
 	if errors.Is(err, flag.ErrHelp) {
@@ -275,65 +293,113 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return nil
 
 	case modeTopic:
-		topic, err := loadTopic(ctx, pool, opts.topicID)
-		if err != nil {
-			return err
-		}
-
-		threshold := opts.threshold
-		if threshold == nil {
-			threshold = &topic.MatchCutoff
-		}
-
-		scope := "all findings"
-		if opts.subscribedOnly {
-			scope = "findings from subscribed feeds"
-		}
-		fmt.Fprintf(out, "topic %d %q (owner %s) vs %s\n\n", topic.ID, topic.Name, topic.OwnerEmail, scope)
-
-		rows, err := topFindingsByTopic(ctx, pool, opts.topicID, opts.limit, opts.subscribedOnly)
-		if err != nil {
-			return err
-		}
-		renderScores(out, rows, threshold)
-		return nil
+		return rankForTopic(ctx, pool, opts, out)
 
 	case modeQuery:
-		tei := embeddings.NewTEIClient(teiURL(), teiTimeout())
-		vec, err := tei.Embed(ctx, radar.TopicEmbedText(opts.query))
-		if err != nil {
-			return fmt.Errorf("embed query: %w", err)
+		models := llama.New(modelsURL(), modelsTimeout())
+		var judge radar.Judge
+		if opts.judge {
+			judge = radar.NewLlamaJudge(models)
 		}
-		matchVec, err := radar.NewReference(tei).TopicMatchVector(ctx, vec)
-		if err != nil {
-			return fmt.Errorf("match vector of query: %w", err)
-		}
-
-		fmt.Fprintf(out, "query %q\n\n", opts.query)
-
-		rows, err := topFindingsByVector(ctx, pool, pgvector.NewVector(vec), pgvector.NewVector(matchVec), opts.limit)
-		if err != nil {
-			return err
-		}
-		renderScores(out, rows, opts.threshold)
-		return nil
+		return rankForText(ctx, pool, radar.NewLlamaEmbedder(models), judge, opts, out)
 	}
 
 	return fmt.Errorf("unknown mode %q", opts.mode)
 }
 
-func teiURL() string {
-	if url := os.Getenv("LINKTHECA_TEI_URL"); url != "" {
+func rankForTopic(ctx context.Context, pool *pgxpool.Pool, opts *options, out io.Writer) error {
+	topic, err := loadTopic(ctx, pool, opts.topicID)
+	if err != nil {
+		return err
+	}
+
+	rows, err := topFindingsByTopic(ctx, pool, opts.topicID, opts.limit, opts.subscribedOnly)
+	if err != nil {
+		return err
+	}
+
+	scope := "all findings"
+	if opts.subscribedOnly {
+		scope = "findings from subscribed feeds"
+	}
+	fmt.Fprintf(out, "topic %d %q (owner %s) vs %s, shows what the judge is %s sure of\n\n",
+		topic.ID, topic.Name, topic.OwnerEmail, scope, percent(&topic.Line))
+
+	return renderFindings(out, rows, nil)
+}
+
+// rankForText ranks findings for a text as a new topic would. judge may be nil.
+func rankForText(
+	ctx context.Context, pool *pgxpool.Pool, embedder radar.Embedder, judge radar.Judge, opts *options, out io.Writer,
+) error {
+	vec, err := embedder.Embed(ctx, radar.TopicText(opts.query))
+	if err != nil {
+		return fmt.Errorf("embed the text: %w", err)
+	}
+
+	probe, offset := radar.LearnVector(vec, nil)
+	rows, err := topFindingsByVector(ctx, pool, probe, offset, opts.limit)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "text %q\n\n", opts.query)
+	if judge == nil {
+		return renderFindings(out, rows, nil)
+	}
+
+	store := radar.NewStore(pool)
+	return renderFindings(out, rows, func(r *scoredFinding) error {
+		if r.Score < radar.ReadCutoff {
+			return nil
+		}
+
+		f, err := store.GetFindingForEmbed(ctx, r.ID)
+		if err != nil {
+			return fmt.Errorf("get finding %d: %w", r.ID, err)
+		}
+		margin, err := judge.Margin(ctx, radar.Reading{About: opts.query, Article: f.Article})
+		if err != nil {
+			return fmt.Errorf("ask the judge about finding %d: %w", r.ID, err)
+		}
+		r.Margin = &margin
+
+		return nil
+	})
+}
+
+// renderFindings prints rows, each after fill has added to it. fill may be nil.
+func renderFindings(out io.Writer, rows []scoredFinding, fill func(*scoredFinding) error) error {
+	if len(rows) == 0 {
+		fmt.Fprintln(out, "no findings with a vector — is a worker running?")
+		return nil
+	}
+
+	t := table{w: out}
+	for _, r := range rows {
+		if fill != nil {
+			if err := fill(&r); err != nil {
+				return err
+			}
+		}
+		t.print(r)
+	}
+
+	return nil
+}
+
+func modelsURL() string {
+	if url := os.Getenv("LINKTHECA_RADAR_MODELS_URL"); url != "" {
 		return url
 	}
+
 	return "http://localhost:8081"
 }
 
-func teiTimeout() time.Duration {
-	if raw := os.Getenv("LINKTHECA_TEI_TIMEOUT"); raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil {
-			return d
-		}
+func modelsTimeout() time.Duration {
+	if d, err := time.ParseDuration(os.Getenv("LINKTHECA_RADAR_MODELS_TIMEOUT")); err == nil {
+		return d
 	}
-	return 30 * time.Second
+
+	return 3 * time.Minute
 }

@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 	"github.com/ismd/linktheca/internal/core/config"
 	"github.com/ismd/linktheca/internal/core/logging"
 	"github.com/ismd/linktheca/internal/core/media"
+	"github.com/ismd/linktheca/internal/radar"
 	"github.com/ismd/linktheca/internal/server"
 	"github.com/ismd/linktheca/internal/testing/testdb"
 	"github.com/stretchr/testify/require"
@@ -30,6 +32,7 @@ func TestIntegrationFullAuthFlow(t *testing.T) {
 	pool := testdb.New(t)
 	cfg := &config.Config{
 		HTTPAddr:            ":0",
+		SiteEnabled:         true,
 		LogLevel:            "error",
 		LogFormat:           "text",
 		JWTSecret:           "integration-test-secret-that-is-long-enough",
@@ -115,6 +118,7 @@ func TestIntegrationRegistrationDisabled(t *testing.T) {
 	pool := testdb.New(t)
 	cfg := &config.Config{
 		HTTPAddr:            ":0",
+		SiteEnabled:         true,
 		JWTSecret:           "integration-test-secret-that-is-long-enough",
 		JWTAccessTTL:        15 * 60 * 1_000_000_000,
 		JWTRefreshTTL:       24 * 60 * 60 * 1_000_000_000,
@@ -140,6 +144,7 @@ func TestIntegrationRegistrationDisabled(t *testing.T) {
 func TestRadarDisabled_Returns403OnAnyRoute(t *testing.T) {
 	cfg := &config.Config{
 		HTTPAddr:     ":0",
+		SiteEnabled:  true,
 		JWTSecret:    "test-secret-at-least-32-bytes-long-for-hmac",
 		JWTAccessTTL: 15 * time.Minute,
 		RadarEnabled: false,
@@ -186,6 +191,7 @@ func newMediaServer(t *testing.T, mediaDir string) *http.Server {
 	srv := server.New(server.Deps{
 		Config: &config.Config{
 			HTTPAddr:     ":0",
+			SiteEnabled:  true,
 			JWTSecret:    "test-secret-at-least-32-bytes-long-for-hmac",
 			JWTAccessTTL: 15 * time.Minute,
 			MediaDir:     mediaDir,
@@ -299,4 +305,86 @@ func TestMediaImageRejectsTraversal(t *testing.T) {
 		require.NotEqual(t, http.StatusOK, rec.Code, "path %s", path)
 		require.NotContains(t, rec.Body.String(), "secret", "path %s", path)
 	}
+}
+
+// A worker node says that it is alive and nothing else.
+func TestSiteDisabled_onlyHealth(t *testing.T) {
+	srv := server.New(server.Deps{
+		Config: &config.Config{RadarEnabled: true},
+		Logger: slog.New(slog.DiscardHandler),
+		Radar:  &server.RadarDeps{},
+	})
+	defer srv.Close()
+
+	for path, want := range map[string]int{
+		"/healthz": http.StatusOK, "/auth/me": http.StatusNotFound, "/radar/topics": http.StatusNotFound,
+		"/media/images/a.png": http.StatusNotFound,
+	} {
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, want, rec.Code, path)
+	}
+}
+
+func TestIntegrationRadarIsWired(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+
+	pool := testdb.New(t)
+	queue := &queue{}
+	srv := server.New(server.Deps{
+		Config: &config.Config{
+			SiteEnabled: true, RadarEnabled: true, RadarMaxUserFeeds: 5, RadarContentRetention: 24 * time.Hour,
+			JWTSecret: "integration-test-secret-that-is-long-enough", JWTAccessTTL: 15 * time.Minute,
+			JWTRefreshTTL: time.Hour, RegistrationEnabled: true,
+		},
+		Logger: slog.New(slog.DiscardHandler),
+		DB:     pool,
+		Radar:  &server.RadarDeps{Queue: queue, Judge: radar.ScoreJudge{}},
+	})
+	defer srv.Close()
+
+	call := func(method, path, token, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := call(http.MethodPost, "/auth/register", "",
+		`{"email":"a@example.com","password":"a-strong-password","display_name":"A"}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var reg auth.AuthResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&reg))
+	token := reg.Tokens.AccessToken
+
+	require.Equal(t, http.StatusUnauthorized, call(http.MethodGet, "/radar/topics", "", "").Code)
+	rec = call(http.MethodPost, "/radar/topics", token, `{"description":"Go","except":"AI"}`)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"except":"AI"`)
+	require.Equal(t, 1, queue.topics)
+
+	rec = call(http.MethodPost, "/radar/topics/preview", token, `{"description":"Rust"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"status":"reading"`)
+	require.Equal(t, 1, queue.drafts)
+
+	for _, path := range []string{"/radar/topics", "/radar/matches?standing=maybe", "/radar/status", "/radar/feeds", "/admin/radar/feeds"} {
+		require.Equal(t, http.StatusOK, call(http.MethodGet, path, token, "").Code, path)
+	}
+}
+
+type queue struct{ topics, drafts int }
+
+func (q *queue) CheckTopic(context.Context, int64) error {
+	q.topics++
+	return nil
+}
+
+func (q *queue) CheckDraft(context.Context, radar.Draft) error {
+	q.drafts++
+	return nil
 }

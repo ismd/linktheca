@@ -3,13 +3,15 @@ import { Link, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ApiError } from "@/shared/api/errors";
 import { Button } from "@/shared/ui/button";
-import { useTopicQuery, useMatchesQuery } from "@/features/radar/use-radar";
+import { useTopicQuery, useMatchesFollow, useMatchesQuery } from "@/features/radar/use-radar";
 import { useUpdateTopic, useDeleteTopic } from "@/features/radar/use-mutations";
 import { TopicHeader } from "@/features/radar/components/TopicHeader";
 import { StatsLine } from "@/features/radar/components/StatsLine";
 import { MatchGrid } from "@/features/radar/components/MatchGrid";
 import { MatchGridSkeleton } from "@/features/radar/components/MatchGridSkeleton";
 import { EmptyTopicMatches } from "@/features/radar/components/EmptyTopicMatches";
+import { MaybeSection } from "@/features/radar/components/MaybeSection";
+import { PreparingNote } from "@/features/radar/components/PreparingNote";
 import { EditTopicDialog } from "@/features/radar/components/EditTopicDialog";
 import { DeleteTopicConfirm } from "@/features/radar/components/DeleteTopicConfirm";
 import { ErrorPanel } from "@/shared/ui/ErrorPanel";
@@ -19,6 +21,8 @@ export default function TopicRoute() {
   const id = Number(topicId);
   const topic = useTopicQuery(id);
   const matches = useMatchesQuery({ topicId: id });
+  const stats = topic.data?.stats;
+  useMatchesFollow(stats && `${stats.totalCount} ${stats.maybeCount}`);
   const update = useUpdateTopic();
   const del = useDeleteTopic();
   const navigate = useNavigate();
@@ -92,6 +96,13 @@ export default function TopicRoute() {
         togglePending={update.isPending}
       />
       <StatsLine topic={t} />
+      {t.checking && (
+        <p role="status" className="font-body italic text-base text-muted-foreground">
+          Radar is reading the stored articles for this topic
+          {t.leftToCheck ? `, ${t.leftToCheck} to go` : ""}.
+        </p>
+      )}
+      {t.isActive && <PreparingNote />}
 
       <div className="rule-thick my-8" />
 
@@ -115,7 +126,7 @@ export default function TopicRoute() {
           onRetry={() => matches.refetch()}
         />
       ) : matches.items.length === 0 ? (
-        <EmptyTopicMatches />
+        <EmptyTopicMatches checking={t.checking} />
       ) : (
         <>
           <MatchGrid matches={matches.items} />
@@ -132,6 +143,8 @@ export default function TopicRoute() {
           )}
         </>
       )}
+
+      <MaybeSection topicId={t.id} />
 
       <EditTopicDialog topic={t} open={editOpen} onOpenChange={setEditOpen} />
       <DeleteTopicConfirm

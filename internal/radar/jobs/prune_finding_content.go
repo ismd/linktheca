@@ -10,9 +10,9 @@ import (
 	"github.com/riverqueue/river"
 )
 
-// PruneFindingContentWorker deletes downloaded pages of findings that matched
-// no topic once they are older than the retention period. Radar downloads
-// every link of every subscribed feed, and almost all of them match nothing.
+// PruneFindingContentWorker deletes downloaded pages of findings that no topic
+// shows once they are older than the retention period. Radar downloads every
+// link of every subscribed feed, and almost all of them match nothing.
 type PruneFindingContentWorker struct {
 	river.WorkerDefaults[PruneFindingContentArgs]
 	store     *radar.Store

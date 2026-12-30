@@ -1,29 +1,22 @@
-import { useState } from "react";
-import { Check, X } from "lucide-react";
-import { ApiError } from "@/shared/api/errors";
+import { useEffect, useState, type ReactNode } from "react";
 import { useDebouncedValue } from "@/shared/lib/use-debounced-value";
-import {
-  MIN_PREVIEW_DESCRIPTION,
-  useTopicPreviewQuery,
-} from "../use-radar";
-import type { MatchFinding, PreviewMatch, TopicMark, Verdict } from "../types";
+import { findingSource, findingTitle, percent } from "../finding";
+import { MIN_TOPIC_TEXT, useTopicPreviewQuery } from "../use-radar";
+import type {
+  MatchFinding,
+  PreviewRow as Row,
+  PreviewStanding,
+  TopicMark,
+  TopicPreview,
+  Verdict,
+} from "../types";
+import { MarkButtons } from "./MarkButtons";
+import { PreparingNote } from "./PreparingNote";
 
 const DEBOUNCE_MS = 500;
 
-function host(u: string): string {
-  try {
-    return new URL(u).host.replace(/^www\./, "");
-  } catch {
-    return u;
-  }
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof ApiError && err.code === "embedder_unavailable") {
-    return "Embedder is offline — no preview right now.";
-  }
-  return "Could not score this description.";
-}
+/** Without an answer for this long, the user is told what they are waiting for. */
+const STALLED_MS = 30_000;
 
 /** marks with the verdict on finding set, or taken back when verdict is null. */
 function withMark(marks: TopicMark[], finding: MatchFinding, verdict: Verdict | null): TopicMark[] {
@@ -31,104 +24,82 @@ function withMark(marks: TopicMark[], finding: MatchFinding, verdict: Verdict | 
   return verdict === null ? rest : [...rest, { verdict, finding }];
 }
 
-function FindingLink({ finding: f, muted }: { finding: MatchFinding; muted: boolean }) {
+function FindingLink({
+  finding: f,
+  muted,
+  note,
+}: {
+  finding: MatchFinding;
+  muted: boolean;
+  /** Shown next to the source. */
+  note?: string;
+}) {
   return (
     <div className="min-w-0 flex-1">
-      {/* A new tab keeps the half-written topic in this dialog intact. */}
+      {/* A new tab keeps the half-written topic in this dialog intact. The link
+          is relative so that it clips the sr-only text too, which would
+          otherwise make the dialog scroll sideways. */}
       <a
         href={`/radar/findings/${f.id}`}
         target="_blank"
         rel="noopener noreferrer"
-        className={`block font-body text-sm leading-snug truncate underline-offset-2 hover:text-vermillion hover:underline ${
+        className={`relative block font-body text-sm leading-snug truncate underline-offset-2 hover:text-vermillion hover:underline ${
           muted ? "text-muted-foreground" : "text-ink"
         }`}
       >
-        {f.title ?? host(f.url)}
+        {findingTitle(f)}
         <span className="sr-only"> (opens in a new tab)</span>
       </a>
       <p className="label-sc text-muted-foreground">
-        {f.feedTitle ?? host(f.url)}
+        {findingSource(f)}
+        {note && <span className="text-ink-3"> · {note}</span>}
       </p>
     </div>
   );
 }
 
-const markButton =
-  "inline-flex h-7 w-7 items-center justify-center border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ink/20";
+const NOTES: Partial<Record<PreviewStanding, string>> = {
+  maybe: "maybe",
+  excepted: "left out",
+};
 
-function MarkButtons({
-  finding,
-  verdict,
-  onMark,
-}: {
-  finding: MatchFinding;
-  verdict: Verdict | null;
-  onMark: (finding: MatchFinding, verdict: Verdict | null) => void;
-}) {
-  const relevant = verdict === "relevant";
+function Confidence({ row }: { row: Row }) {
+  if (row.standing === "pending") {
+    return (
+      <span className="skeleton h-3 w-8 shrink-0 self-center">
+        <span className="sr-only">Not read yet</span>
+      </span>
+    );
+  }
   return (
-    <div className="flex shrink-0 gap-1 self-center">
-      <button
-        type="button"
-        aria-label="About this topic"
-        aria-pressed={relevant}
-        title="About this topic"
-        onClick={() => onMark(finding, relevant ? null : "relevant")}
-        className={`${markButton} ${
-          relevant
-            ? "border-ink bg-ink text-paper"
-            : "border-rule text-muted-foreground hover:border-ink hover:text-ink"
-        }`}
-      >
-        <Check className="h-3.5 w-3.5" aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        aria-label="Not about this topic"
-        title="Not about this topic"
-        onClick={() => onMark(finding, "irrelevant")}
-        className={`${markButton} border-rule text-muted-foreground hover:border-vermillion hover:text-vermillion`}
-      >
-        <X className="h-3.5 w-3.5" aria-hidden="true" />
-      </button>
-    </div>
+    <span
+      className={`w-8 shrink-0 font-mono text-xs tabular-nums ${
+        row.standing === "match" ? "text-vermillion" : "text-muted-foreground"
+      }`}
+    >
+      {row.confidence === null ? "—" : percent(row.confidence)}
+    </span>
   );
 }
 
 function PreviewRow({
-  item,
-  muted,
+  row,
   verdict,
   onMark,
 }: {
-  item: PreviewMatch;
-  muted: boolean;
+  row: Row;
   verdict: Verdict | null;
-  onMark?: (finding: MatchFinding, verdict: Verdict | null) => void;
+  onMark?: (verdict: Verdict | null) => void;
 }) {
   return (
     <li className="flex items-baseline gap-3 py-2">
-      <span
-        className={`font-mono text-xs tabular-nums shrink-0 ${
-          muted ? "text-muted-foreground" : "text-vermillion"
-        }`}
-      >
-        {item.similarity.toFixed(2)}
-      </span>
-      <FindingLink finding={item.finding} muted={muted} />
-      {onMark && <MarkButtons finding={item.finding} verdict={verdict} onMark={onMark} />}
-    </li>
-  );
-}
-
-function ThresholdRule({ threshold }: { threshold: number }) {
-  return (
-    <li className="flex items-center gap-3 py-2" aria-hidden="true">
-      <span className="h-px flex-1 bg-rule" />
-      <span className="label-sc text-muted-foreground">
-        threshold {threshold.toFixed(2)}
-      </span>
-      <span className="h-px flex-1 bg-rule" />
+      <Confidence row={row} />
+      <FindingLink
+        finding={row.finding}
+        muted={row.standing === "no" || row.standing === "excepted"}
+        note={NOTES[row.standing]}
+      />
+      {onMark && <MarkButtons verdict={verdict} onMark={onMark} />}
     </li>
   );
 }
@@ -208,113 +179,163 @@ function MarksSummary({
   );
 }
 
+/** The articles that would not match, folded away. They can still be marked, in
+ * case Radar is wrong about one. */
+function FoldedRows({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="mt-1 border-t border-rule pt-2">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <span className="font-body text-sm text-muted-foreground">{label}</span>
+        <button
+          type="button"
+          className="label-sc text-muted-foreground underline-offset-2 hover:text-ink hover:underline"
+          aria-expanded={open}
+          aria-label={open ? "Hide what would not match" : "Show what would not match"}
+          onClick={() => setOpen((o) => !o)}
+        >
+          {open ? "Hide" : "Show"}
+        </button>
+      </div>
+      {open && <ul className="flex flex-col">{children}</ul>}
+    </div>
+  );
+}
+
+/** Whether value has stayed the same for ms. */
+function useUnchangedFor(value: string, ms: number): boolean {
+  const [old, setOld] = useState<string | null>(null);
+
+  useEffect(() => {
+    const id = setTimeout(() => setOld(value), ms);
+    return () => clearTimeout(id);
+  }, [value, ms]);
+
+  return old === value;
+}
+
+/** How far Radar has got with the rows it reads, or what came out. */
+function summary({ status, items }: TopicPreview): string {
+  const count = (s: PreviewStanding) => items.filter((i) => i.standing === s).length;
+  if (status === "reading") return "reading the topic…";
+  if (status === "checking") {
+    const near = items.filter((i) => !i.far).length;
+    return `read ${near - count("pending")} of ${near}…`;
+  }
+  const found = `${count("match") || "no"} ${count("match") === 1 ? "match" : "matches"}`;
+  return count("maybe") > 0 ? `${found} · ${count("maybe")} maybe` : found;
+}
+
+/** Whether a row is folded away: what is too far at once, what Radar has read
+ * and rejected when it is done, so that rows stay put while it reads. */
+function isFolded(row: Row, done: boolean): boolean {
+  return row.standing === "no" && row.rejected && (row.far || done);
+}
+
+function foldedLabel(count: number, done: boolean, alone: boolean): string {
+  if (!done) return `${count} more ${count === 1 ? "is" : "are"} too far from the topic to be read.`;
+  if (alone) return `${count} ${count === 1 ? "article" : "articles"} would not match.`;
+  return `${count} ${count === 1 ? "other" : "others"} would not match.`;
+}
+
+function Note({ children }: { children: ReactNode }) {
+  return <p className="font-body text-sm text-muted-foreground py-2">{children}</p>;
+}
+
 type Props = {
   description: string;
+  /** What the topic leaves out. */
+  except?: string;
   /** Marks given so far. With onMarksChange the rows can be marked ✓ / ✗. */
   marks?: TopicMark[];
   onMarksChange?: (marks: TopicMark[]) => void;
 };
 
-export function TopicPreviewPanel({ description, marks = [], onMarksChange }: Props) {
-  const debouncedDescription = useDebouncedValue(description, DEBOUNCE_MS);
-  const query = useTopicPreviewQuery(debouncedDescription, marks);
+/** The stored articles closest to a topic that is being written, and Radar's
+ * answer to each as it reads them. */
+export function TopicPreviewPanel({ description, except = "", marks = [], onMarksChange }: Props) {
+  const about = useDebouncedValue(description, DEBOUNCE_MS);
+  const leftOut = useDebouncedValue(except, DEBOUNCE_MS);
+  const query = useTopicPreviewQuery(about, leftOut, marks);
 
-  const tooShort = debouncedDescription.trim().length < MIN_PREVIEW_DESCRIPTION;
-  const verdicts = new Map(marks.map((m) => [m.finding.id, m.verdict]));
+  const tooShort = about.trim().length < MIN_TOPIC_TEXT;
   const preview = query.data;
-  // A row marked ✗ leaves at once, before the preview is scored again.
-  const items = (preview?.items ?? []).filter((i) => verdicts.get(i.finding.id) !== "irrelevant");
-  const aboveCount = preview
-    ? items.filter((i) => i.similarity >= preview.threshold).length
-    : 0;
+  const items = preview?.items ?? [];
+  const done = preview?.status === "done";
+  const folded = items.filter((i) => isFolded(i, done));
+  const shown = items.filter((i) => !isFolded(i, done));
+  const reading = !preview || preview.status === "reading";
+  // Rows of the text before the last change are not about this one.
+  const progress = !preview || query.isPlaceholderData ? "reading the topic…" : summary(preview);
+  const waiting = !tooShort && !query.isError && preview?.status !== "done";
+  const stalled = useUnchangedFor(`${waiting} ${about} ${leftOut} ${progress}`, STALLED_MS);
+  const more = done ? preview.close - items.filter((i) => !i.far).length : 0;
+  const verdicts = new Map(marks.map((m) => [m.finding.id, m.verdict]));
 
-  const onMark = onMarksChange
-    ? (finding: MatchFinding, verdict: Verdict | null) =>
-        onMarksChange(withMark(marks, finding, verdict))
-    : undefined;
+  const previewRow = (row: Row) => (
+    <PreviewRow
+      key={row.finding.id}
+      row={row}
+      verdict={verdicts.get(row.finding.id) ?? null}
+      onMark={onMarksChange && ((v) => onMarksChange(withMark(marks, row.finding, v)))}
+    />
+  );
 
   return (
-    <section
-      className="border border-rule bg-paper-2 px-3 py-2"
-      aria-live="polite"
-    >
+    <section className="border border-rule bg-paper-2 px-3 py-2" aria-live="polite">
       <div className="flex items-baseline justify-between gap-3">
         <h3 className="label-sc text-ink-3">Would match</h3>
-        {!tooShort && query.isFetching && (
-          <span className="label-sc text-muted-foreground">scoring…</span>
-        )}
-        {!tooShort && !query.isFetching && preview && items.length > 0 && (
-          <span className="label-sc text-muted-foreground">
-            {aboveCount} above cutoff
-          </span>
+        {!tooShort && (preview ? reading || items.length > 0 : !query.isError) && (
+          <span className="label-sc text-muted-foreground">{progress}</span>
         )}
       </div>
-      {onMark && !tooShort && items.length > 0 && (
+      {onMarksChange && !tooShort && preview && items.length > 0 && (
         <p className="font-body text-xs text-muted-foreground">
-          Mark rows ✓ or ✗ and the topic learns what you mean.
+          {preview.line === 0.5 ? "" : "About "}
+          {percent(preview.line)} and up is a match. Mark rows ✓ or ✗ and the topic learns what you
+          mean.
         </p>
       )}
 
       {tooShort ? (
-        <p className="font-body text-sm text-muted-foreground py-2">
-          Write a sentence or two and Radar will show what it would catch.
-        </p>
-      ) : query.isError ? (
+        <Note>Write a few words and Radar will show what it would catch.</Note>
+      ) : !preview && query.isError ? (
         <p className="font-body text-sm text-vermillion-dark py-2">
-          {errorMessage(query.error)}
+          Could not try this out. You can still save it.
         </p>
-      ) : !preview ? (
+      ) : reading ? (
         <PreviewSkeleton />
       ) : items.length === 0 ? (
-        <p className="font-body text-sm text-muted-foreground py-2">
-          Nothing in your subscribed feeds scores against this yet.
-        </p>
+        <Note>There are no articles in your feeds to try this on yet.</Note>
+      ) : shown.length === 0 ? (
+        <Note>Nothing in your feeds matches this yet. Radar will watch for it.</Note>
       ) : (
-        <ul className="flex flex-col">
-          {items.map((item, i) => (
-            <PreviewRowWithCutoff
-              key={item.finding.id}
-              item={item}
-              previous={items[i - 1]}
-              threshold={preview.threshold}
-              verdict={verdicts.get(item.finding.id) ?? null}
-              onMark={onMark}
-            />
-          ))}
-        </ul>
+        <ul className="flex flex-col">{shown.map(previewRow)}</ul>
       )}
+      {!tooShort && !reading && folded.length > 0 && (
+        <FoldedRows label={foldedLabel(folded.length, done, shown.length === 0)}>
+          {folded.map(previewRow)}
+        </FoldedRows>
+      )}
+
+      {waiting && stalled && (
+        <Note>
+          This takes a while: the models may still be starting, or are busy with other articles.
+          You can save the topic now, Radar reads on by itself.
+        </Note>
+      )}
+      {!tooShort && more > 0 && (
+        <Note>
+          {more} more stored {more === 1 ? "article comes" : "articles come"} close. Radar reads
+          them once you save.
+        </Note>
+      )}
+      {!tooShort && <PreparingNote />}
 
       {onMarksChange && marks.length > 0 && (
         <MarksSummary marks={marks} onChange={onMarksChange} />
       )}
     </section>
-  );
-}
-
-/**
- * Renders one row, prefixed by the cutoff rule when this is the first item
- * that falls below the threshold — the same visual radar-sim prints.
- */
-function PreviewRowWithCutoff({
-  item,
-  previous,
-  threshold,
-  verdict,
-  onMark,
-}: {
-  item: PreviewMatch;
-  previous: PreviewMatch | undefined;
-  threshold: number;
-  verdict: Verdict | null;
-  onMark?: (finding: MatchFinding, verdict: Verdict | null) => void;
-}) {
-  const below = item.similarity < threshold;
-  const firstBelow = below && (previous === undefined || previous.similarity >= threshold);
-
-  return (
-    <>
-      {firstBelow && <ThresholdRule threshold={threshold} />}
-      <PreviewRow item={item} muted={below} verdict={verdict} onMark={onMark} />
-    </>
   );
 }

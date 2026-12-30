@@ -14,34 +14,19 @@ import {
 import { Input } from "@/shared/ui/input";
 import { Label } from "@/shared/ui/label";
 import { Button } from "@/shared/ui/button";
-import { ApiError } from "@/shared/api/errors";
+import { topicSaveError, topicTexts } from "../topic-form";
 import { useUpdateTopic } from "../use-mutations";
 import { useTopicMarksQuery } from "../use-radar";
 import type { TopicMark, TopicWithStats } from "../types";
 import type { UpdateTopicInput } from "../api";
-import { TOPIC_DESCRIPTION_PLACEHOLDER, TopicWritingTips } from "./TopicWritingTips";
+import { TopicFields } from "./TopicFields";
 import { TopicPreviewPanel } from "./TopicPreviewPanel";
 
 const schema = z.object({
-  description: z
-    .string()
-    .trim()
-    .min(10, "Write at least 10 characters")
-    .max(2000, "Too long — keep it to a few sentences"),
+  ...topicTexts,
   name: z.string().trim().min(1, "Name is required").max(200, "Name too long"),
 });
 type FormValues = z.infer<typeof schema>;
-
-function mapError(err: unknown): string {
-  if (err instanceof ApiError) {
-    if (err.code === "embedder_unavailable") {
-      return "Embedder is currently unavailable. Try again in a moment.";
-    }
-    if (err.status === 400) return err.message || "Invalid input";
-    return "Could not save — please try again";
-  }
-  return "Could not save — please try again";
-}
 
 type Props = {
   topic: TopicWithStats;
@@ -58,9 +43,13 @@ function EditTopicForm({ topic, onClose }: { topic: TopicWithStats; onClose: () 
     formState: { errors },
   } = useForm<FormValues>({
     resolver: zodResolver(schema),
-    defaultValues: { name: topic.name, description: topic.description },
+    defaultValues: {
+      name: topic.name,
+      description: topic.description,
+      except: topic.except ?? "",
+    },
   });
-  const draftDescription = useWatch({ control, name: "description" });
+  const [description, except] = useWatch({ control, name: ["description", "except"] });
   const [topError, setTopError] = useState<string | null>(null);
 
   // The saved marks until the user changes them. Marking waits for them to
@@ -74,6 +63,7 @@ function EditTopicForm({ topic, onClose }: { topic: TopicWithStats; onClose: () 
     const patch: UpdateTopicInput = {};
     if (values.name !== topic.name) patch.name = values.name;
     if (values.description !== topic.description) patch.description = values.description;
+    if (values.except !== (topic.except ?? "")) patch.except = values.except;
     if (editedMarks !== null) patch.marks = editedMarks;
     if (Object.keys(patch).length === 0) {
       onClose();
@@ -84,7 +74,7 @@ function EditTopicForm({ topic, onClose }: { topic: TopicWithStats; onClose: () 
       toast.success("Saved");
       onClose();
     } catch (err) {
-      setTopError(mapError(err));
+      setTopError(topicSaveError(err));
     }
   });
 
@@ -98,27 +88,16 @@ function EditTopicForm({ topic, onClose }: { topic: TopicWithStats; onClose: () 
           {topError}
         </div>
       )}
-      <div className="flex flex-col gap-2">
-        <Label htmlFor="edit-topic-desc" className="label-sc text-ink-3">
-          What to watch for
-        </Label>
-        <textarea
-          id="edit-topic-desc"
-          rows={4}
-          placeholder={TOPIC_DESCRIPTION_PLACEHOLDER}
-          className="border border-rule bg-paper px-3 py-2 font-body text-base placeholder:text-muted-foreground/70 focus:outline-none focus:ring-2 focus:ring-ink/10"
-          aria-invalid={errors.description ? "true" : "false"}
-          aria-describedby="edit-topic-tips"
-          disabled={update.isPending}
-          {...register("description")}
-        />
-        {errors.description && (
-          <p className="text-sm text-vermillion-dark">{errors.description.message}</p>
-        )}
-        <TopicWritingTips id="edit-topic-tips" />
-      </div>
+      <TopicFields
+        id="edit-topic"
+        description={register("description")}
+        except={register("except")}
+        errors={errors}
+        disabled={update.isPending}
+      />
       <TopicPreviewPanel
-        description={draftDescription}
+        description={description}
+        except={except}
         marks={marks}
         onMarksChange={savedMarks.isSuccess ? setEditedMarks : undefined}
       />
@@ -153,7 +132,7 @@ export function EditTopicDialog({ topic, open, onOpenChange }: Props) {
         <DialogHeader>
           <DialogTitle className="display-tight text-3xl">Edit topic</DialogTitle>
           <DialogDescription className="label-sc text-muted-foreground">
-            Changing what to watch for re-scores the topic; renaming it doesn&rsquo;t.
+            Changing what to watch for has the stored articles read again; renaming doesn&rsquo;t.
           </DialogDescription>
         </DialogHeader>
         {open && <EditTopicForm topic={topic} onClose={() => onOpenChange(false)} />}

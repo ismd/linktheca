@@ -3,29 +3,37 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { http, HttpResponse } from "msw";
+import { MemoryRouter, useLocation } from "react-router";
 import { server } from "@/test/setup";
 import { useAuthStore } from "@/features/auth/store";
 import { Toaster } from "@/shared/ui/sonner";
 import { useNewTopicStore } from "../use-new-topic-store";
 import { NewTopicDialog } from "./NewTopicDialog";
 
+function Address() {
+  return <output aria-label="Address">{useLocation().pathname}</output>;
+}
+
 function Wrap({ children }: { children: React.ReactNode }) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return (
-    <QueryClientProvider client={qc}>
-      {children}
-      <Toaster />
-    </QueryClientProvider>
+    <MemoryRouter initialEntries={["/library"]}>
+      <QueryClientProvider client={qc}>
+        {children}
+        <Toaster />
+        <Address />
+      </QueryClientProvider>
+    </MemoryRouter>
   );
 }
 
 const rawTopic = {
   id: 1, user_id: 1, name: "X", description: "Long enough description.",
-  match_threshold: 0.55, is_active: true, has_embedding: true,
+  except: null, is_active: true, checking: false,
   created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
-  stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null },
+  stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null, maybe_count: 0 },
 };
 
 beforeEach(() => {
@@ -36,12 +44,13 @@ beforeEach(() => {
   // The description field probes for matches while it is typed in.
   server.use(
     http.post("/api/radar/topics/preview", () =>
-      HttpResponse.json({ items: [], threshold: 0.55 })),
+      HttpResponse.json({ status: "done", items: [], close: 0, line: 0.5 })),
+    http.get("/api/radar/status", () => HttpResponse.json({ last_sweep_at: null })),
   );
 });
 
 describe("NewTopicDialog", () => {
-  it("has a single field and no name input", () => {
+  it("asks what to watch for and what to leave out, but not for a name", () => {
     render(
       <Wrap>
         <NewTopicDialog />
@@ -49,10 +58,11 @@ describe("NewTopicDialog", () => {
     );
     expect(screen.getByLabelText(/what to watch for/i)).toBeInTheDocument();
     expect(screen.queryByLabelText(/^name$/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/headline of an article/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Except")).toBeInTheDocument();
+    expect(screen.getByText(/a few words are enough/i)).toBeInTheDocument();
   });
 
-  it("submits only the description and closes on success", async () => {
+  it("saves a short topic with its exception and opens its page", async () => {
     let captured: unknown = null;
     server.use(
       http.post("/api/radar/topics", async ({ request }) => {
@@ -68,24 +78,23 @@ describe("NewTopicDialog", () => {
     );
     await user.type(
       screen.getByLabelText(/what to watch for/i),
-      "  CRDTs and offline-first tooling, the user-owned data movement. ",
+      "  Go ",
     );
+    await user.type(screen.getByLabelText("Except"), " Job offers ");
     await user.click(screen.getByRole("button", { name: /save/i }));
 
-    // dialog closes
     await screen.findByText(/saved/i);
     expect(useNewTopicStore.getState().isOpen).toBe(false);
-    expect(captured).toEqual({
-      description: "CRDTs and offline-first tooling, the user-owned data movement.",
-    });
+    expect(screen.getByLabelText("Address")).toHaveTextContent("/radar/topics/1");
+    expect(captured).toEqual({ description: "Go", except: "Job offers" });
   });
 
-  it("shows specific error on 503 embedder_unavailable and stays open", async () => {
+  it("shows the server's objection and stays open", async () => {
     server.use(
       http.post("/api/radar/topics", () =>
         HttpResponse.json(
-          { error: "embedder_unavailable", message: "embedding service is unavailable" },
-          { status: 503 },
+          { error: "bad_request", message: "at most 200 marks" },
+          { status: 400 },
         )),
     );
     const user = userEvent.setup();
@@ -97,17 +106,19 @@ describe("NewTopicDialog", () => {
     await user.type(screen.getByLabelText(/what to watch for/i), "Long enough description for radar.");
     await user.click(screen.getByRole("button", { name: /save/i }));
 
-    expect(await screen.findByText(/embedder/i)).toBeInTheDocument();
+    expect(await screen.findByText("at most 200 marks")).toBeInTheDocument();
     expect(useNewTopicStore.getState().isOpen).toBe(true);
+    expect(screen.getByLabelText("Address")).toHaveTextContent("/library");
   });
 
   it("previews what the typed description would match", async () => {
     server.use(
       http.post("/api/radar/topics/preview", () =>
         HttpResponse.json({
+          status: "done",
           items: [
             {
-              similarity: 0.72,
+              standing: "match", confidence: 0.88, far: false, rejected: false,
               finding: {
                 id: 1, feed_id: 5, feed_title: "Lobsters",
                 url: "https://x.example/1", title: "Local-first software",
@@ -116,7 +127,8 @@ describe("NewTopicDialog", () => {
               },
             },
           ],
-          threshold: 0.55,
+          close: 1,
+          line: 0.5,
         })),
     );
     const user = userEvent.setup();
@@ -126,7 +138,7 @@ describe("NewTopicDialog", () => {
       </Wrap>,
     );
 
-    expect(screen.getByText(/write a sentence or two/i)).toBeInTheDocument();
+    expect(screen.getByText(/write a few words/i)).toBeInTheDocument();
 
     await user.type(
       screen.getByLabelText(/what to watch for/i),
@@ -138,16 +150,17 @@ describe("NewTopicDialog", () => {
     ).toBeInTheDocument();
   });
 
-  it("validates the description before submit", async () => {
+  it("validates both texts before submit", async () => {
     const user = userEvent.setup();
     render(
       <Wrap>
         <NewTopicDialog />
       </Wrap>,
     );
-    await user.type(screen.getByLabelText(/what to watch for/i), "   short   ");
+    await user.type(screen.getByLabelText(/what to watch for/i), "   C   ");
+    await user.type(screen.getByLabelText("Except"), "x");
     await user.click(screen.getByRole("button", { name: /save/i }));
-    expect(await screen.findByText(/at least 10 characters/i)).toBeInTheDocument();
+    expect(await screen.findAllByText(/at least 2 characters/i)).toHaveLength(2);
   });
 
   it("sends the marks given in the preview with the new topic", async () => {
@@ -155,15 +168,17 @@ describe("NewTopicDialog", () => {
     server.use(
       http.post("/api/radar/topics/preview", () =>
         HttpResponse.json({
+          status: "done",
           items: [{
-            similarity: 0.26,
+            standing: "match", confidence: 0.88, far: false, rejected: false,
             finding: {
               id: 9, feed_id: 5, feed_title: "HN", url: "https://x.example/9",
               title: "Docker has always used microVMs", summary: null,
               published_at: null, discovered_at: "2026-05-18T09:00:00Z",
             },
           }],
-          threshold: 0.18,
+          close: 1,
+          line: 0.5,
         })),
       http.post("/api/radar/topics", async ({ request }) => {
         captured = await request.json();

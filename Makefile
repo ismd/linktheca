@@ -2,15 +2,15 @@
 
 help:
 	@echo "Available targets:"
-	@echo "  dev-db           - start Postgres in Docker"
-	@echo "  dev-db-down      - stop Postgres"
+	@echo "  dev-db           - start Postgres and Radar's models in Docker"
+	@echo "  dev-db-down      - stop them"
 	@echo "  dev-db-logs      - follow Postgres logs"
 	@echo "  dev-run          - run backend with dev database"
 	@echo "  run              - run backend locally"
 	@echo "  test             - run all Go tests with race detector"
 	@echo "  test-unit        - run only unit tests (skip integration)"
 	@echo "  test-integration - run only integration tests"
-	@echo "  smoke-radar      - smoke tests with real TEI (slow)"
+	@echo "  smoke-radar      - smoke tests with the real models from dev-db (slow)"
 	@echo "  lint             - go vet"
 	@echo "  tidy             - go mod tidy"
 	@echo "  build            - build the backend binary"
@@ -28,7 +28,7 @@ dev-db-logs:
 dev-run:
 	LINKTHECA_DB_DSN="postgres://linktheca:linktheca@localhost:5432/linktheca?sslmode=disable" \
 	LINKTHECA_JWT_SECRET="dev-only-secret-that-is-at-least-32-bytes-long" \
-	LINKTHECA_TEI_URL="http://localhost:8081" \
+	LINKTHECA_RADAR_MODELS_URL="http://localhost:8081" \
 	LINKTHECA_RADAR_ENABLED=true \
 	make run
 
@@ -45,7 +45,7 @@ test-integration:
 	go test ./... -race -count=1 -run Integration
 
 smoke-radar:
-	go test -tags=smoke -timeout=10m -count=1 ./internal/radar/... ./internal/core/embeddings/...
+	go test -tags=smoke -timeout=10m -count=1 -run Smoke ./internal/radar/...
 
 lint:
 	go vet ./...

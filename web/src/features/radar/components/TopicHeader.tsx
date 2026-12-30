@@ -28,6 +28,11 @@ export function TopicHeader({
         <p className="mt-4 font-body text-lg text-ink-3 leading-relaxed max-w-[680px]">
           {topic.description}
         </p>
+        {topic.except && (
+          <p className="mt-2 font-body italic text-base text-muted-foreground max-w-[680px]">
+            except {topic.except}
+          </p>
+        )}
       </div>
       <div className="hidden md:flex gap-2 flex-shrink-0 pt-1">
         <Button variant="outline" onClick={onEdit} aria-label="Edit topic">

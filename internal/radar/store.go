@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/pgvector/pgvector-go"
 )
 
 type Store struct {
@@ -21,40 +20,51 @@ func NewStore(db *pgxpool.Pool) *Store {
 	return &Store{db: db}
 }
 
-func (s *Store) CreateTopic(ctx context.Context, p CreateTopicParams) (*Topic, error) {
-	row := s.db.QueryRow(ctx, `
-		INSERT INTO radar_topics (user_id, name, description, match_threshold, match_cutoff)
-		VALUES ($1, $2, $3, $4, $4)
-		RETURNING id, user_id, name, description, match_threshold, match_cutoff, is_active,
-		          embedding IS NOT NULL, created_at, updated_at
-	`, p.UserID, p.Name, p.Description, p.MatchThreshold)
+// topicColumns are what scanTopic reads.
+const topicColumns = `id, user_id, name, description, except_text, strictness, is_active,
+	is_active AND checked_at IS NULL, created_at, updated_at`
 
+func scanTopic(row pgx.Row) (*Topic, error) {
 	var t Topic
-	if err := row.Scan(&t.ID, &t.UserID, &t.Name, &t.Description,
-		&t.MatchThreshold, &t.MatchCutoff, &t.IsActive, &t.HasEmbedding, &t.CreatedAt, &t.UpdatedAt); err != nil {
-		return nil, fmt.Errorf("create topic: %w", err)
+	if err := row.Scan(&t.ID, &t.UserID, &t.Name, &t.Description, &t.Except, &t.Strictness,
+		&t.IsActive, &t.Checking, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		return nil, err
 	}
 
 	return &t, nil
 }
 
-// UpdateTopicEmbedding stores a topic's embedding together with the model it
-// is matched with (see LearnTopic).
-func (s *Store) UpdateTopicEmbedding(ctx context.Context, topicID int64, vec pgvector.Vector, m TopicModel) error {
-	cmd, err := s.db.Exec(ctx, `
-		UPDATE radar_topics
-		SET embedding = $1, match_embedding = $2, match_offset = $3, match_cutoff = $4, updated_at = now()
-		WHERE id = $5`,
-		vec, pgvector.NewVector(m.MatchVec), m.Offset, m.Cutoff, topicID)
+// CreateTopic saves a topic together with the questions it asks and the marks
+// given to it in the dialog.
+func (s *Store) CreateTopic(ctx context.Context, p CreateTopicParams) (*Topic, error) {
+	var topic *Topic
+
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		question, err := ensureQuestion(ctx, tx, &p.Description)
+		if err != nil {
+			return err
+		}
+		except, err := ensureQuestion(ctx, tx, p.Except)
+		if err != nil {
+			return err
+		}
+
+		topic, err = scanTopic(tx.QueryRow(ctx, `
+			INSERT INTO radar_topics (user_id, name, description, except_text, question_id, except_question_id)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			RETURNING `+topicColumns,
+			p.UserID, p.Name, p.Description, p.Except, question, except))
+		if err != nil {
+			return err
+		}
+
+		return replaceTopicFeedback(ctx, tx, p.UserID, topic.ID, p.Feedback)
+	})
 	if err != nil {
-		return fmt.Errorf("update topic embedding: %w", err)
+		return nil, fmt.Errorf("create topic: %w", err)
 	}
 
-	if cmd.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-
-	return nil
+	return topic, nil
 }
 
 // wrapPgError converts known Postgres errors into package-level sentinels.
@@ -190,17 +200,27 @@ func (s *Store) GetFeedForFetch(ctx context.Context, feedID int64) (*FeedFetchSt
 	return &st, nil
 }
 
-// MarkFeedFetched records a successful fetch. The channel title is written
-// only when the column is still empty, so an admin's manual name always wins.
-func (s *Store) MarkFeedFetched(ctx context.Context, feedID int64, etag, lastModified, title *string) error {
+// MarkFeedFetched records a successful fetch.
+func (s *Store) MarkFeedFetched(ctx context.Context, feedID int64, etag, lastModified *string) error {
 	_, err := s.db.Exec(ctx, `
 		UPDATE radar_feeds
-		SET last_fetched_at = now(), etag = $1, last_modified = $2, last_error = NULL,
-		    title = coalesce(title, nullif(btrim($4), ''))
+		SET last_fetched_at = now(), etag = $1, last_modified = $2, last_error = NULL
 		WHERE id = $3
-	`, etag, lastModified, feedID, title)
+	`, etag, lastModified, feedID)
 
 	return err
+}
+
+// FillFeedTitle names a feed after its channel, unless it already has a title:
+// one that was typed in stays.
+func (s *Store) FillFeedTitle(ctx context.Context, feedID int64, title string) error {
+	if _, err := s.db.Exec(ctx, `
+		UPDATE radar_feeds SET title = nullif(btrim($2), '')
+		WHERE id = $1 AND title IS NULL`, feedID, title); err != nil {
+		return fmt.Errorf("fill title of feed %d: %w", feedID, err)
+	}
+
+	return nil
 }
 
 func (s *Store) MarkFeedError(ctx context.Context, feedID int64, errMsg string) error {
@@ -257,199 +277,36 @@ func (s *Store) GetFindingByExternalID(ctx context.Context, feedID int64, extern
 	return &f, nil
 }
 
-// UpdateFindingEmbedding stores a finding's article embedding together with
-// the vector it is matched with (see FindingMatchVector).
-func (s *Store) UpdateFindingEmbedding(ctx context.Context, findingID int64, vec, matchVec pgvector.Vector) error {
-	cmd, err := s.db.Exec(ctx,
-		`UPDATE radar_findings SET embedding = $1, match_embedding = $2 WHERE id = $3`,
-		vec, matchVec, findingID)
-
-	if err != nil {
-		return fmt.Errorf("update finding embedding: %w", err)
-	}
-
-	if cmd.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-
-	return nil
-}
-
-// MatchFindingToTopics inserts matches for all subscribed+active topics of
-// the finding's feed whose score reaches the topic's cutoff and that the user
-// has not marked the finding irrelevant for. The score is the inner product
-// of the two match vectors less the topic's offset (see LearnTopic); it is
-// stored as the match's similarity.
-// Returns the number of matches inserted (existing rows are not counted).
-func (s *Store) MatchFindingToTopics(ctx context.Context, findingID int64) (int64, error) {
-	cmd, err := s.db.Exec(ctx, `
-		INSERT INTO radar_topic_matches (topic_id, finding_id, similarity, state)
-		SELECT rt.id,
-		       $1,
-		       -(rt.match_embedding <#> f.match_embedding) - rt.match_offset AS score,
-		       'new'
-		FROM radar_topics rt
-		JOIN radar_feed_subscriptions rfs ON rfs.user_id = rt.user_id
-		JOIN radar_findings f ON f.id = $1
-		WHERE rfs.feed_id = f.feed_id
-		  AND rt.is_active
-		  AND rt.match_embedding IS NOT NULL
-		  AND f.match_embedding IS NOT NULL
-		  AND -(rt.match_embedding <#> f.match_embedding) - rt.match_offset >= rt.match_cutoff
-		  AND NOT EXISTS (
-		      SELECT 1 FROM radar_topic_feedback fb
-		      WHERE fb.topic_id = rt.id AND fb.finding_id = f.id AND fb.verdict = 'irrelevant')
-		ON CONFLICT (topic_id, finding_id) DO NOTHING
-	`, findingID)
-
-	if err != nil {
-		return 0, fmt.Errorf("match finding: %w", err)
-	}
-
-	return cmd.RowsAffected(), nil
-}
-
-// PreviewFindings ranks the user's subscribed findings by their score against
-// a topic model, the way MatchFindingToTopics would score them, leaving out
-// the findings in exclude.
-func (s *Store) PreviewFindings(ctx context.Context, userID int64, m TopicModel, exclude []int64, limit int) ([]PreviewMatch, error) {
-	if exclude == nil {
-		exclude = []int64{}
-	}
-
-	matchVec := pgvector.NewVector(m.MatchVec)
-	rows, err := s.db.Query(ctx, `
-		SELECT -(f.match_embedding <#> $2) - $4 AS score,
-		       f.id, f.feed_id, fd.title AS feed_title,
-		       f.url, f.title, COALESCE(f.summary, ac.excerpt),
-		       f.published_at, f.discovered_at
-		FROM radar_findings f
-		JOIN radar_feeds fd ON fd.id = f.feed_id
-		JOIN radar_feed_subscriptions rfs
-		  ON rfs.feed_id = f.feed_id AND rfs.user_id = $1
-		LEFT JOIN article_contents ac ON ac.id = f.content_id
-		WHERE f.match_embedding IS NOT NULL
-		  AND f.id <> ALL($5)
-		ORDER BY f.match_embedding <#> $2
-		LIMIT $3`, userID, matchVec, limit, m.Offset, exclude)
-	if err != nil {
-		return nil, fmt.Errorf("preview findings: %w", err)
-	}
-	defer rows.Close()
-
-	items := []PreviewMatch{}
-	for rows.Next() {
-		var p PreviewMatch
-		if err := rows.Scan(
-			&p.Similarity,
-			&p.Finding.ID, &p.Finding.FeedID, &p.Finding.FeedTitle,
-			&p.Finding.URL, &p.Finding.Title, &p.Finding.Summary,
-			&p.Finding.PublishedAt, &p.Finding.DiscoveredAt,
-		); err != nil {
-			return nil, fmt.Errorf("scan preview finding: %w", err)
-		}
-		items = append(items, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("rows: %w", err)
-	}
-	return items, nil
-}
-
-// FillTopicMatchEmbeddings derives the match vector of every embedded topic
-// that has none yet, q − c, from the stored embedding q and the reference
-// centroid c. Topics embedded before match vectors existed need it once.
-func (s *Store) FillTopicMatchEmbeddings(ctx context.Context, centroid pgvector.Vector) (int64, error) {
-	cmd, err := s.db.Exec(ctx, `
-		UPDATE radar_topics
-		SET match_embedding = embedding - $1
-		WHERE embedding IS NOT NULL AND match_embedding IS NULL`, centroid)
-	if err != nil {
-		return 0, fmt.Errorf("fill topic match embeddings: %w", err)
-	}
-
-	return cmd.RowsAffected(), nil
-}
-
-// ListFindingsWithoutMatchEmbedding returns up to limit embedded findings that
-// have no match vector yet, newest first.
-func (s *Store) ListFindingsWithoutMatchEmbedding(ctx context.Context, limit int) ([]int64, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT id FROM radar_findings
-		WHERE embedding IS NOT NULL AND match_embedding IS NULL
-		ORDER BY discovered_at DESC
-		LIMIT $1`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list findings without match embedding: %w", err)
-	}
-
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-	if err != nil {
-		return nil, fmt.Errorf("collect findings without match embedding: %w", err)
-	}
-
-	return ids, nil
-}
-
-// FindingForTitleEmbed is what completing a finding's match vector needs: the
-// title to embed and the article embedding to combine it with.
-type FindingForTitleEmbed struct {
-	ID                int64
-	Title             *string
-	Embedding         *pgvector.Vector
-	HasMatchEmbedding bool
-}
-
-func (s *Store) GetFindingForTitleEmbed(ctx context.Context, findingID int64) (*FindingForTitleEmbed, error) {
-	row := s.db.QueryRow(ctx,
-		`SELECT id, title, embedding, match_embedding IS NOT NULL
-		 FROM radar_findings WHERE id = $1`, findingID)
-
-	var f FindingForTitleEmbed
-	if err := row.Scan(&f.ID, &f.Title, &f.Embedding, &f.HasMatchEmbedding); err != nil {
-		return nil, wrapPgError(err)
-	}
-
-	return &f, nil
-}
-
-// FillFindingMatchEmbedding stores the match vector of a finding that has
-// none. A finding re-embedded in the meantime already has one that fits its
-// new embedding, and keeps it.
-func (s *Store) FillFindingMatchEmbedding(ctx context.Context, findingID int64, matchVec pgvector.Vector) error {
-	if _, err := s.db.Exec(ctx,
-		`UPDATE radar_findings SET match_embedding = $2 WHERE id = $1 AND match_embedding IS NULL`,
-		findingID, matchVec); err != nil {
-		return fmt.Errorf("fill finding match embedding: %w", err)
-	}
-
-	return nil
-}
-
+// FindingForEmbed is what a finding's vector is made from.
 type FindingForEmbed struct {
-	ID      int64
-	Title   *string
-	Summary *string
-	// Text is the article text downloaded for the finding, nil when the page
-	// was not fetched or has been pruned since.
-	Text         *string
+	Article      Article
 	HasEmbedding bool
 }
 
 func (s *Store) GetFindingForEmbed(ctx context.Context, findingID int64) (*FindingForEmbed, error) {
-	row := s.db.QueryRow(ctx,
-		`SELECT f.id, f.title, f.summary, ac.text, f.embedding IS NOT NULL
-		 FROM radar_findings f
-		 LEFT JOIN article_contents ac ON ac.id = f.content_id
-		 WHERE f.id = $1`, findingID)
-
-	var f FindingForEmbed
-	if err := row.Scan(&f.ID, &f.Title, &f.Summary, &f.Text, &f.HasEmbedding); err != nil {
+	var (
+		f                          FindingForEmbed
+		url                        string
+		title, site, page, summary *string
+	)
+	err := s.db.QueryRow(ctx, `
+		SELECT f.url, f.title, fd.title, `+pageStartSQL+`, f.summary, f.embedding IS NOT NULL
+		FROM radar_findings f
+		JOIN radar_feeds fd ON fd.id = f.feed_id
+		LEFT JOIN article_contents ac ON ac.id = f.content_id
+		WHERE f.id = $1`, findingID,
+	).Scan(&url, &title, &site, &page, &summary, &f.HasEmbedding)
+	if err != nil {
 		return nil, wrapPgError(err)
 	}
 
+	f.Article = NewArticle(url, title, site, page, summary)
 	return &f, nil
 }
+
+// pageStartSQL is as much of a page as the models could need: pages can be
+// long, and only their opening is read (see NewArticle). It outlives the page.
+const pageStartSQL = `COALESCE(left(ltrim(ac.text, E' \t\r\n'), 1200), f.page_start)`
 
 type FindingForFetch struct {
 	ID        int64
@@ -504,21 +361,27 @@ func (s *Store) SetFindingContent(ctx context.Context, findingID, contentID int6
 }
 
 // PruneFindingContent deletes pages that Radar downloaded and no longer
-// needs: fetched before cutoff, linked only to findings that matched no
-// topic, and not saved to anyone's Library. Their findings keep everything
-// but the text, embeddings included, so they still show up in topic previews
-// and stay usable for learning from what users do with matches later.
+// needs: fetched before cutoff, linked only to findings that no topic shows,
+// and not saved to anyone's Library. Their findings keep the start of the text,
+// which is all that a topic created later needs.
 func (s *Store) PruneFindingContent(ctx context.Context, cutoff time.Time) (int64, error) {
 	cmd, err := s.db.Exec(ctx, `
-		DELETE FROM article_contents ac
-		WHERE ac.fetched_at < $1
-		  AND EXISTS (SELECT 1 FROM radar_findings f WHERE f.content_id = ac.id)
-		  AND NOT EXISTS (SELECT 1 FROM library_items li WHERE li.content_id = ac.id)
-		  AND NOT EXISTS (
-		        SELECT 1
-		        FROM radar_findings f
-		        JOIN radar_topic_matches m ON m.finding_id = f.id
-		        WHERE f.content_id = ac.id)`, cutoff)
+		WITH unneeded AS MATERIALIZED (
+			SELECT ac.id FROM article_contents ac
+			WHERE ac.fetched_at < $1
+			  AND EXISTS (SELECT 1 FROM radar_findings f WHERE f.content_id = ac.id)
+			  AND NOT EXISTS (SELECT 1 FROM library_items li WHERE li.content_id = ac.id)
+			  AND NOT EXISTS (
+			        SELECT 1
+			        FROM radar_findings f
+			        JOIN radar_topic_matches m ON m.finding_id = f.id
+			        WHERE f.content_id = ac.id AND m.standing <> 'hidden')
+		), started AS (
+			UPDATE radar_findings f SET page_start = `+pageStartSQL+`
+			FROM article_contents ac
+			WHERE ac.id = f.content_id AND ac.id IN (SELECT id FROM unneeded)
+		)
+		DELETE FROM article_contents WHERE id IN (SELECT id FROM unneeded)`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("prune finding content: %w", err)
 	}
@@ -528,27 +391,27 @@ func (s *Store) PruneFindingContent(ctx context.Context, cutoff time.Time) (int6
 
 const topicsWithStatsSQL = `
 SELECT
-  t.id, t.user_id, t.name, t.description,
-  t.match_threshold, t.match_cutoff, t.is_active,
-  t.embedding IS NOT NULL AS has_embedding,
+  t.id, t.user_id, t.name, t.description, t.except_text, t.strictness, t.is_active,
+  t.is_active AND t.checked_at IS NULL AS checking,
   t.created_at, t.updated_at,
   COALESCE(m.new_count, 0)    AS new_count,
   COALESCE(m.total_count, 0)  AS total_count,
   COALESCE(m.source_count, 0) AS source_count,
   m.last_match_at,
+  COALESCE(m.maybe_count, 0)  AS maybe_count,
   COALESCE(fb.relevant, 0)    AS marked_relevant,
   COALESCE(fb.irrelevant, 0)  AS marked_irrelevant
 FROM radar_topics t
 LEFT JOIN LATERAL (
   SELECT
-    COUNT(*) FILTER (WHERE state = 'new') AS new_count,
-    COUNT(*)                              AS total_count,
-    COUNT(DISTINCT f.feed_id)             AS source_count,
-    MAX(matched_at)                       AS last_match_at
+    COUNT(*) FILTER (WHERE m.standing = 'match' AND m.state = 'new') AS new_count,
+    COUNT(*) FILTER (WHERE m.standing = 'match')                     AS total_count,
+    COUNT(DISTINCT f.feed_id) FILTER (WHERE m.standing = 'match')    AS source_count,
+    MAX(m.matched_at) FILTER (WHERE m.standing = 'match')            AS last_match_at,
+    COUNT(*) FILTER (WHERE m.standing = 'maybe')                     AS maybe_count
   FROM radar_topic_matches m
   JOIN radar_findings f ON f.id = m.finding_id
   WHERE m.topic_id = t.id
-    AND ` + notHiddenSQL + `
 ) m ON true
 LEFT JOIN LATERAL (
   SELECT
@@ -559,23 +422,13 @@ LEFT JOIN LATERAL (
 ) fb ON true
 WHERE t.user_id = $1`
 
-// notHiddenSQL keeps a match m out of lists and counts once the user marked
-// its finding as not about the topic. The match row stays, so taking the mark
-// back restores it as it was.
-const notHiddenSQL = `NOT EXISTS (
-    SELECT 1 FROM radar_topic_feedback hidden
-    WHERE hidden.topic_id = m.topic_id
-      AND hidden.finding_id = m.finding_id
-      AND hidden.verdict = 'irrelevant')`
-
 func scanTopicWithStats(row pgx.Row) (*TopicWithStats, error) {
 	var t TopicWithStats
 	if err := row.Scan(
-		&t.ID, &t.UserID, &t.Name, &t.Description,
-		&t.MatchThreshold, &t.MatchCutoff, &t.IsActive, &t.HasEmbedding,
-		&t.CreatedAt, &t.UpdatedAt,
+		&t.ID, &t.UserID, &t.Name, &t.Description, &t.Except, &t.Strictness, &t.IsActive,
+		&t.Checking, &t.CreatedAt, &t.UpdatedAt,
 		&t.Stats.NewCount, &t.Stats.TotalCount, &t.Stats.SourceCount, &t.Stats.LastMatchAt,
-		&t.Stats.MarkedRelevant, &t.Stats.MarkedIrrelevant,
+		&t.Stats.MaybeCount, &t.Stats.MarkedRelevant, &t.Stats.MarkedIrrelevant,
 	); err != nil {
 		return nil, err
 	}
@@ -616,59 +469,93 @@ func (s *Store) GetTopicWithStats(ctx context.Context, userID, topicID int64) (*
 	return t, nil
 }
 
+// UpdateTopic applies a partial patch. A topic whose words changed, or that
+// was paused and goes on, has the stored articles to read again; its matches
+// stay until the judge has read them for the new words.
 func (s *Store) UpdateTopic(ctx context.Context, userID, topicID int64, p UpdateTopicParams) (*Topic, error) {
-	setClauses := []string{}
-	args := []any{}
-	argIdx := 1
+	var topic *Topic
 
-	if p.Name != nil {
-		setClauses = append(setClauses, fmt.Sprintf("name = $%d", argIdx))
-		args = append(args, *p.Name)
-		argIdx++
-	}
-	if p.Description != nil {
-		setClauses = append(setClauses, fmt.Sprintf("description = $%d", argIdx))
-		args = append(args, *p.Description)
-		argIdx++
-	}
-	if p.MatchThreshold != nil {
-		setClauses = append(setClauses, fmt.Sprintf("match_threshold = $%d", argIdx))
-		args = append(args, *p.MatchThreshold)
-		argIdx++
-	}
-	if p.IsActive != nil {
-		setClauses = append(setClauses, fmt.Sprintf("is_active = $%d", argIdx))
-		args = append(args, *p.IsActive)
-		argIdx++
-	}
-
-	if len(setClauses) == 0 {
-		// Defensive: caller (service) is expected to validate non-empty patch.
-		return nil, fmt.Errorf("%w: no fields to update", ErrInvalidInput)
-	}
-
-	setClauses = append(setClauses, "updated_at = now()")
-
-	query := fmt.Sprintf(`UPDATE radar_topics
-		SET %s
-		WHERE id = $%d AND user_id = $%d
-		RETURNING id, user_id, name, description, match_threshold, match_cutoff, is_active,
-		          embedding IS NOT NULL, created_at, updated_at`,
-		strings.Join(setClauses, ", "), argIdx, argIdx+1)
-	args = append(args, topicID, userID)
-
-	var t Topic
-	err := s.db.QueryRow(ctx, query, args...).Scan(
-		&t.ID, &t.UserID, &t.Name, &t.Description,
-		&t.MatchThreshold, &t.MatchCutoff, &t.IsActive, &t.HasEmbedding,
-		&t.CreatedAt, &t.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
+	err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var (
+			name, description string
+			except            *string
+			active            bool
+			question          int64
+			exceptQuestion    *int64
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT name, description, except_text, is_active, question_id, except_question_id
+			FROM radar_topics
+			WHERE id = $1 AND user_id = $2
+			FOR UPDATE`, topicID, userID,
+		).Scan(&name, &description, &except, &active, &question, &exceptQuestion)
+		if err != nil {
+			return wrapPgError(err)
 		}
+
+		oldQuestion, oldExceptQuestion, wasActive := question, exceptQuestion, active
+		if p.Name != nil {
+			name = *p.Name
+		}
+		if p.IsActive != nil {
+			active = *p.IsActive
+		}
+		if p.Description != nil {
+			description = *p.Description
+			id, err := ensureQuestion(ctx, tx, p.Description)
+			if err != nil {
+				return err
+			}
+			question = *id
+		}
+		if p.Except != nil {
+			if except = p.Except; *except == "" {
+				except = nil
+			}
+			if exceptQuestion, err = ensureQuestion(ctx, tx, except); err != nil {
+				return err
+			}
+		}
+
+		reworded := question != oldQuestion
+		recheck := reworded || !equalIDs(exceptQuestion, oldExceptQuestion) || (active && !wasActive)
+
+		topic, err = scanTopic(tx.QueryRow(ctx, `
+			UPDATE radar_topics
+			SET name = $2, description = $3, except_text = $4, is_active = $5,
+			    question_id = $6, except_question_id = $7,
+			    match_embedding = CASE WHEN $8 THEN NULL ELSE match_embedding END,
+			    checked_at = CASE WHEN $9 THEN NULL ELSE checked_at END,
+			    updated_at = now()
+			WHERE id = $1
+			RETURNING `+topicColumns,
+			topicID, name, description, except, active, question, exceptQuestion, reworded, recheck))
+		if err != nil {
+			return err
+		}
+
+		if p.Feedback == nil {
+			return nil
+		}
+
+		return replaceTopicFeedback(ctx, tx, userID, topicID, *p.Feedback)
+	})
+	if errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	if err != nil {
 		return nil, fmt.Errorf("update topic: %w", err)
 	}
-	return &t, nil
+
+	return topic, nil
+}
+
+func equalIDs(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	return *a == *b
 }
 
 func (s *Store) DeleteTopic(ctx context.Context, userID, topicID int64) error {
@@ -683,41 +570,79 @@ func (s *Store) DeleteTopic(ctx context.Context, userID, topicID int64) error {
 	return nil
 }
 
-func (s *Store) ListMatches(ctx context.Context, userID int64, p ListMatchesParams) ([]MatchView, int, error) {
-	// total
-	countQuery := `
+// matchViewSQL selects a MatchView with everything but the article. $1 is the
+// user, $2 the version of the judge whose answers count.
+const matchViewSQL = `
+	SELECT
+	  m.id, m.topic_id, t.name AS topic_name, m.standing,
+	  a.margin, m.state, m.matched_at, fb.verdict,
+	  f.id, f.feed_id, fd.title AS feed_title,
+	  f.url, f.title, COALESCE(f.summary, ac.excerpt),
+	  f.published_at, f.discovered_at%s
+	FROM radar_topic_matches m
+	JOIN radar_topics t   ON t.id = m.topic_id AND t.user_id = $1
+	JOIN radar_findings f ON f.id = m.finding_id
+	JOIN radar_feeds fd   ON fd.id = f.feed_id
+	LEFT JOIN article_contents ac ON ac.id = f.content_id
+	LEFT JOIN radar_answers a
+	  ON a.question_id = t.question_id AND a.finding_id = f.id AND a.judge = $2
+	LEFT JOIN radar_topic_feedback fb ON fb.topic_id = m.topic_id AND fb.finding_id = m.finding_id
+	WHERE `
+
+func scanMatchView(row pgx.Row, more ...any) (*MatchView, error) {
+	var (
+		m      MatchView
+		margin *float32
+	)
+	dest := []any{
+		&m.ID, &m.TopicID, &m.TopicName, &m.Standing,
+		&margin, &m.State, &m.MatchedAt, &m.Verdict,
+		&m.Finding.ID, &m.Finding.FeedID, &m.Finding.FeedTitle,
+		&m.Finding.URL, &m.Finding.Title, &m.Finding.Summary,
+		&m.Finding.PublishedAt, &m.Finding.DiscoveredAt,
+	}
+	if err := row.Scan(append(dest, more...)...); err != nil {
+		return nil, err
+	}
+
+	m.Confidence = confidenceOf(margin)
+	return &m, nil
+}
+
+func confidenceOf(margin *float32) *float32 {
+	if margin == nil {
+		return nil
+	}
+
+	c := Confidence(*margin)
+	return &c
+}
+
+// ListMatches returns a page of the user's matches, the latest articles first,
+// and how many there are. Articles are ordered by when Radar found them, not by
+// when a topic got to them: a new topic reads months of articles in one go, the
+// best first.
+func (s *Store) ListMatches(ctx context.Context, userID int64, judge int16, p ListMatchesParams) ([]MatchView, int, error) {
+	var total int
+	if err := s.db.QueryRow(ctx, `
 		SELECT count(*)
 		FROM radar_topic_matches m
 		JOIN radar_topics t ON t.id = m.topic_id
 		WHERE t.user_id = $1
-		  AND ($2::bigint IS NULL OR m.topic_id = $2)
-		  AND ($3::text   IS NULL OR m.state    = $3)
-		  AND ` + notHiddenSQL
-	var total int
-	if err := s.db.QueryRow(ctx, countQuery, userID, p.TopicID, p.State).Scan(&total); err != nil {
+		  AND m.standing = $2
+		  AND ($3::bigint IS NULL OR m.topic_id = $3)
+		  AND ($4::text   IS NULL OR m.state    = $4)`,
+		userID, p.Standing, p.TopicID, p.State).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count matches: %w", err)
 	}
 
-	rows, err := s.db.Query(ctx, `
-		SELECT
-		  m.id, m.topic_id, t.name AS topic_name,
-		  m.similarity, m.state, m.matched_at, fb.verdict,
-		  f.id, f.feed_id, fd.title AS feed_title,
-		  f.url, f.title, COALESCE(f.summary, ac.excerpt),
-		  f.published_at, f.discovered_at
-		FROM radar_topic_matches m
-		JOIN radar_topics t   ON t.id = m.topic_id
-		JOIN radar_findings f ON f.id = m.finding_id
-		JOIN radar_feeds fd   ON fd.id = f.feed_id
-		LEFT JOIN article_contents ac ON ac.id = f.content_id
-		LEFT JOIN radar_topic_feedback fb ON fb.topic_id = m.topic_id AND fb.finding_id = m.finding_id
-		WHERE t.user_id = $1
-		  AND ($2::bigint IS NULL OR m.topic_id = $2)
-		  AND ($3::text   IS NULL OR m.state    = $3)
-		  AND `+notHiddenSQL+`
-		ORDER BY m.matched_at DESC
-		LIMIT $4 OFFSET $5`,
-		userID, p.TopicID, p.State, p.Limit, p.Offset)
+	rows, err := s.db.Query(ctx, fmt.Sprintf(matchViewSQL, "")+`
+		      m.standing = $3
+		  AND ($4::bigint IS NULL OR m.topic_id = $4)
+		  AND ($5::text   IS NULL OR m.state    = $5)
+		ORDER BY f.discovered_at DESC, m.id DESC
+		LIMIT $6 OFFSET $7`,
+		userID, judge, p.Standing, p.TopicID, p.State, p.Limit, p.Offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list matches: %w", err)
 	}
@@ -725,17 +650,11 @@ func (s *Store) ListMatches(ctx context.Context, userID int64, p ListMatchesPara
 
 	items := []MatchView{}
 	for rows.Next() {
-		var m MatchView
-		if err := rows.Scan(
-			&m.ID, &m.TopicID, &m.TopicName,
-			&m.Similarity, &m.State, &m.MatchedAt, &m.Verdict,
-			&m.Finding.ID, &m.Finding.FeedID, &m.Finding.FeedTitle,
-			&m.Finding.URL, &m.Finding.Title, &m.Finding.Summary,
-			&m.Finding.PublishedAt, &m.Finding.DiscoveredAt,
-		); err != nil {
+		m, err := scanMatchView(rows)
+		if err != nil {
 			return nil, 0, fmt.Errorf("scan match: %w", err)
 		}
-		items = append(items, m)
+		items = append(items, *m)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, fmt.Errorf("rows: %w", err)
@@ -743,37 +662,16 @@ func (s *Store) ListMatches(ctx context.Context, userID int64, p ListMatchesPara
 	return items, total, nil
 }
 
-func (s *Store) GetMatch(ctx context.Context, userID, matchID int64) (*MatchView, error) {
-	row := s.db.QueryRow(ctx, `
-		SELECT
-		  m.id, m.topic_id, t.name AS topic_name,
-		  m.similarity, m.state, m.matched_at, fb.verdict,
-		  f.id, f.feed_id, fd.title AS feed_title,
-		  f.url, f.title, COALESCE(f.summary, ac.excerpt),
-		  f.published_at, f.discovered_at,
-		  ac.id, ac.html, ac.text, ac.byline, ac.site_name, ac.reading_time_seconds
-		FROM radar_topic_matches m
-		JOIN radar_topics t   ON t.id = m.topic_id
-		JOIN radar_findings f ON f.id = m.finding_id
-		JOIN radar_feeds fd   ON fd.id = f.feed_id
-		LEFT JOIN article_contents ac ON ac.id = f.content_id
-		LEFT JOIN radar_topic_feedback fb ON fb.topic_id = m.topic_id AND fb.finding_id = m.finding_id
-		WHERE m.id = $1 AND t.user_id = $2`,
-		matchID, userID)
-
+func (s *Store) GetMatch(ctx context.Context, userID int64, judge int16, matchID int64) (*MatchView, error) {
 	var (
-		mv        MatchView
 		contentID *int64
 		c         FindingContent
 	)
-	if err := row.Scan(
-		&mv.ID, &mv.TopicID, &mv.TopicName,
-		&mv.Similarity, &mv.State, &mv.MatchedAt, &mv.Verdict,
-		&mv.Finding.ID, &mv.Finding.FeedID, &mv.Finding.FeedTitle,
-		&mv.Finding.URL, &mv.Finding.Title, &mv.Finding.Summary,
-		&mv.Finding.PublishedAt, &mv.Finding.DiscoveredAt,
-		&contentID, &c.HTML, &c.Text, &c.Byline, &c.SiteName, &c.ReadingTimeSecs,
-	); err != nil {
+	mv, err := scanMatchView(s.db.QueryRow(ctx, fmt.Sprintf(matchViewSQL, `,
+	  ac.id, ac.html, ac.text, ac.byline, ac.site_name, ac.reading_time_seconds`)+`m.id = $3`,
+		userID, judge, matchID),
+		&contentID, &c.HTML, &c.Text, &c.Byline, &c.SiteName, &c.ReadingTimeSecs)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -784,7 +682,7 @@ func (s *Store) GetMatch(ctx context.Context, userID, matchID int64) (*MatchView
 		mv.Finding.Content = &c
 	}
 
-	return &mv, nil
+	return mv, nil
 }
 
 // GetFinding returns one finding with its downloaded article, provided the

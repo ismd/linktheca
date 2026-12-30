@@ -1,0 +1,101 @@
+# Radar's two models: one finds the articles close to a topic, the other reads
+# them and decides. compose.dev.yaml and compose.prod.yaml include this service;
+# on a server of its own it needs a published port (see README.md).
+#
+# The first start downloads 7.6 GB. The site works meanwhile, and Radar begins
+# once the models are there.
+services:
+  models:
+    image: ${LINKTHECA_MODELS_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b13709}
+    restart: unless-stopped
+    init: true
+    environment:
+      RADAR: ${LINKTHECA_RADAR_ENABLED:-true}
+      JUDGE: ${LINKTHECA_RADAR_JUDGE_ENABLED:-true}
+      URL: ${LINKTHECA_RADAR_MODELS_URL:-http://models:8080}
+      LOADED: ${LINKTHECA_MODELS_LOADED:-1}
+      IDLE_SECONDS: ${LINKTHECA_MODELS_IDLE_SECONDS:-300}
+      THREADS: ${LINKTHECA_MODELS_THREADS:-0}
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        off() {
+          case "$$1" in 0|[Ff]|[Ff]alse|FALSE) return 0 ;; esac
+          return 1
+        }
+        if off "$$RADAR" || [ "$$URL" != http://models:8080 ]; then
+          echo "The models are not needed here."
+          exec sleep infinity
+        fi
+
+        # download FILE BYTES SHA256 REPOSITORY/resolve/REVISION
+        # When it fails, Docker starts this script again, and the download goes
+        # on where it stopped.
+        download() {
+          if [ -f "$$1" ]; then return; fi
+          have=0
+          if [ -f "$$1.part" ]; then have=$$(stat -c %s "$$1.part"); fi
+          if [ "$$have" -lt "$$2" ]; then
+            echo "Downloading $$1..."
+            curl -fsSL -C - -o "$$1.part" "https://huggingface.co/$$4/$$1"
+          fi
+          if ! echo "$$3  $$1.part" | sha256sum -c; then
+            echo "Downloading $$1 from the start..."
+            curl -fsSL -o "$$1.part" "https://huggingface.co/$$4/$$1"
+            echo "$$3  $$1.part" | sha256sum -c
+          fi
+          mv "$$1.part" "$$1"
+        }
+
+        cd /models
+        search=F2LLM-v2-1.7B-q8_0.gguf
+        judge=NVIDIA-Nemotron-3.5-Decision-8B-Q4_K_M.gguf
+        download $$search 1834427712 b698235bf94cb9a9ae9eb1d1bf81357b873f3df43d2b96ac6902b9b6604b4cd0 \
+          sabafallah/F2LLM-v2-GGUF/resolve/f80fd515604a09b094dfc30b4311203cb81989f5
+        if ! off "$$JUDGE"; then
+          download $$judge 5765711136 70d8ea741be0d1a896dac4b4dc57c750ac62a994dc919e5c47e6c72e8c0a0768 \
+            ggml-org/NVIDIA-Nemotron-3.5-Decision-8B-GGUF/resolve/be8a762f2ec4572a4e1498fd080c122e4cdbda04
+        fi
+
+        # The names in brackets are what Radar asks for. A text longer than 2048
+        # tokens is refused and sent again shorter.
+        cat > /tmp/models.ini <<INI
+        version = 1
+        [*]
+        c = 2048
+        b = 2048
+        ub = 2048
+        np = 1
+        cache-ram = 0
+        lm = none
+        fit = off
+        [search]
+        model = /models/$$search
+        embedding = true
+        pooling = last
+        INI
+        if ! off "$$JUDGE"; then
+          printf '[judge]\nmodel = /models/%s\nctxcp = 0\n' $$judge >> /tmp/models.ini
+        fi
+
+        set -- --models-preset /tmp/models.ini --models-max "$$LOADED" --sleep-idle-seconds "$$IDLE_SECONDS"
+        if [ "$$THREADS" != 0 ]; then
+          set -- "$$@" --threads "$$THREADS"
+        fi
+        cd /app # where the server looks for its libraries
+        exec ./llama-server --host 0.0.0.0 --port 8080 "$$@"
+    # Healthy while it downloads, too.
+    healthcheck:
+      test: ["CMD-SHELL", "[ ! -e /tmp/models.ini ] || curl -fs http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+    # The models take what processor time the site leaves, and go first when
+    # memory runs out.
+    cpu_shares: 256
+    oom_score_adj: 500
+    volumes:
+      - linktheca_models:/models
+
+volumes:
+  linktheca_models:

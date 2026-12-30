@@ -1,24 +1,29 @@
 package radar
 
-import (
-	"errors"
-	"math"
-)
+import "math"
 
-// How a topic learns from the user's marks, measured on the matching
-// research corpus: docs/superpowers/plans/2026-11-27-radar-topic-feedback.md.
+// ReadCutoff is the score from which an article is worth reading for a topic. It
+// is soft on purpose: the judge decides.
+const ReadCutoff = 0.19
+
+// How a topic learns, measured on the exam of
+// docs/superpowers/specs/2026-12-29-radar-judge-design.md.
 const (
-	// learnAlpha is how far ✓ moves the topic towards the marked findings:
-	// q' = normalize(q + learnAlpha · mean of their unit match vectors).
-	learnAlpha = 1.0
+	// learnWeight is how far a topic moves towards its examples.
+	learnWeight = 0.7
 
-	// cutoffMargin is how far the cutoff sits above a ✗ finding's score and
-	// below a ✓ finding's.
-	cutoffMargin = 0.005
+	// maxExamples is how many articles a topic learns from.
+	maxExamples = 30
 
-	// streamMeanSample is how many recent findings the stream's mean match
-	// vector is taken over.
-	streamMeanSample = 2000
+	// maybeBand is how far below a topic's line "maybe" reaches.
+	maybeBand = 1
+
+	// lineLimit and linePull hold a topic's line back: a few marks move it,
+	// they do not throw it to an end. With twice the linePull a single mark on
+	// an article the judge is sure about would change the whole topic, and the
+	// exam finds it no better.
+	lineLimit = 4
+	linePull  = 4
 )
 
 // Verdicts a user can give a finding for one topic.
@@ -31,119 +36,152 @@ func validVerdict(v string) bool {
 	return v == VerdictRelevant || v == VerdictIrrelevant
 }
 
-// Example is a finding the user marked for a topic: its match vector and
-// whether they said it is about the topic.
-type Example struct {
-	FindingID int64
-	Vec       []float32
-	Relevant  bool
+// Evidence is everything a topic is learned from.
+type Evidence struct {
+	// AboutVec is the vector of the topic's own words, nil until it has one.
+	AboutVec []float32
+	Marks    []Mark
+	// Accepted are the articles the judge said yes to, surest first, without
+	// those the user marked.
+	Accepted []AcceptedArticle
 }
 
-// TopicModel is what a topic is matched with. A finding with match vector m
-// scores m · MatchVec − Offset and matches when that reaches Cutoff.
+// Mark is a user's verdict on an article.
+type Mark struct {
+	Relevant bool
+	// Margin is what the judge says about the article, nil until it read it.
+	Margin *float32
+	// Vec is the article's vector, nil until it has one.
+	Vec []float32
+}
+
+type AcceptedArticle struct {
+	Margin float32
+	Vec    []float32
+}
+
+// TopicModel is what a topic is matched with.
 type TopicModel struct {
-	MatchVec []float32
-	Offset   float32
-	Cutoff   float32
+	// Line is the margin from which an article belongs to the topic.
+	Line float32
+	// An article with vector d scores Vec · d − Offset. Vec is nil while the
+	// topic has no vector.
+	Vec    []float32
+	Offset float32
 }
 
-// Score returns a finding's score against the model.
-func (m TopicModel) Score(findingVec []float32) float32 {
-	return float32(dot(findingVec, m.MatchVec)) - m.Offset
-}
-
-// LearnTopic builds a topic's model from the embedding q of its description,
-// the reference centroid c, the user's threshold and the findings they marked.
-//
-//   - ✓ findings move the topic towards them: q' = normalize(q + α·mean(m̂)).
-//     Moving towards articles raises every article's score, so the shift of
-//     the stream's mean score, streamMean · (q' − q), is subtracted as the
-//     offset; without it a fixed cutoff lets the stream in. streamMean may be
-//     nil when there is no stream yet, and is only needed with ✓ findings.
-//   - ✗ findings raise the cutoff just above the highest of them; ✓ findings
-//     keep it just below the lowest of them. Neither takes it below the
-//     threshold.
-//
-// With no marks the model is q − c with the threshold as cutoff.
-func LearnTopic(q, centroid, streamMean []float32, threshold float32, examples []Example) (TopicModel, error) {
-	if len(q) == 0 || len(q) != len(centroid) {
-		return TopicModel{}, errors.New("topic and reference embeddings differ in dimensions")
+// Learn builds a topic's model from its own words, the user's marks and the
+// articles it already accepted.
+func Learn(e Evidence) TopicModel {
+	m := TopicModel{Line: lineOf(e.Marks)}
+	if len(e.AboutVec) == 0 {
+		return m
 	}
 
-	var relevant, irrelevant [][]float32
-	for _, e := range examples {
-		if len(e.Vec) != len(q) {
-			return TopicModel{}, errors.New("a marked finding's match vector differs in dimensions")
+	var examples [][]float32
+	for _, mark := range e.Marks {
+		if mark.Relevant && len(mark.Vec) > 0 {
+			examples = append(examples, mark.Vec)
 		}
-		if e.Relevant {
-			relevant = append(relevant, e.Vec)
+	}
+
+	// A generous line does not make doubtful articles good examples, a strict
+	// one makes them bad ones.
+	least := max(m.Line, 0)
+	for _, a := range e.Accepted {
+		if a.Margin >= least {
+			examples = append(examples, a.Vec)
+		}
+	}
+	if len(examples) > maxExamples {
+		examples = examples[:maxExamples]
+	}
+
+	m.Vec, m.Offset = LearnVector(e.AboutVec, examples)
+	return m
+}
+
+// LearnVector returns the vector a topic is searched with and the offset of
+// its scores. Without examples that is the topic's own vector less the mean
+// topic. Examples pull it towards what they have in common beyond the mean
+// article, without making it longer: scores stay comparable.
+func LearnVector(about []float32, examples [][]float32) ([]float32, float32) {
+	v := make([]float64, len(about))
+	var before float64
+	for i := range about {
+		v[i] = float64(about[i]) - float64(meanTopic[i])
+		before += v[i] * v[i]
+	}
+
+	if len(examples) > 0 {
+		weight := learnWeight / float64(len(examples))
+		var after float64
+		for i := range v {
+			for _, d := range examples {
+				v[i] += weight * (float64(d[i]) - float64(meanArticle[i]))
+			}
+			after += v[i] * v[i]
+		}
+
+		if after > 0 {
+			scale := math.Sqrt(before / after)
+			for i := range v {
+				v[i] *= scale
+			}
+		}
+	}
+
+	out := make([]float32, len(v))
+	var offset float64
+	for i := range v {
+		out[i] = float32(v[i])
+		offset += v[i] * float64(meanArticle[i])
+	}
+
+	return out, float32(offset)
+}
+
+// lineOf places a topic's line between the articles marked ✓ and those marked
+// ✗. It is the least of
+//
+//	Σ ln(1 + e^(−y · (margin − line))) + line² / linePull    y = 1 for ✓, −1 for ✗
+//
+// over [−lineLimit, lineLimit]: every mark on the wrong side of the line costs
+// the more the further it is, and so does moving the line away from 0.
+func lineOf(marks []Mark) float32 {
+	// The sum is convex, so its slope crosses zero once.
+	slope := func(line float64) float64 {
+		s := 2 * line / linePull
+		for _, m := range marks {
+			if m.Margin == nil {
+				continue
+			}
+			y := -1.0
+			if m.Relevant {
+				y = 1
+			}
+			s += y / (1 + math.Exp(y*(float64(*m.Margin)-line)))
+		}
+
+		return s
+	}
+
+	low, high := -float64(lineLimit), float64(lineLimit)
+	for range 50 {
+		middle := (low + high) / 2
+		if slope(middle) < 0 {
+			low = middle
 		} else {
-			irrelevant = append(irrelevant, e.Vec)
+			high = middle
 		}
 	}
 
-	moved, offset := moveTowards(q, relevant, streamMean)
-
-	model := TopicModel{MatchVec: make([]float32, len(q)), Offset: offset, Cutoff: threshold}
-	for i := range q {
-		model.MatchVec[i] = moved[i] - centroid[i]
+	line := (low + high) / 2
+	if math.Abs(line) < 1e-6 {
+		return 0
 	}
 
-	for _, v := range irrelevant {
-		model.Cutoff = max(model.Cutoff, model.Score(v)+cutoffMargin)
-	}
-
-	if len(relevant) > 0 {
-		lowest := float32(math.Inf(1))
-		for _, v := range relevant {
-			lowest = min(lowest, model.Score(v))
-		}
-		model.Cutoff = min(model.Cutoff, max(threshold, lowest-cutoffMargin))
-	}
-
-	return model, nil
-}
-
-// moveTowards returns q moved towards the mean direction of the relevant
-// vectors and renormalized, with the shift of the stream's mean score it
-// causes. Without relevant vectors q is returned as is.
-func moveTowards(q []float32, relevant [][]float32, streamMean []float32) ([]float32, float32) {
-	if len(relevant) == 0 {
-		return q, 0
-	}
-
-	sum := make([]float64, len(q))
-	for _, v := range relevant {
-		norm := math.Sqrt(dot(v, v))
-		if norm == 0 {
-			continue
-		}
-		for i, x := range v {
-			sum[i] += float64(x) / norm
-		}
-	}
-
-	moved := make([]float64, len(q))
-	var norm float64
-	for i := range q {
-		moved[i] = float64(q[i]) + learnAlpha*sum[i]/float64(len(relevant))
-		norm += moved[i] * moved[i]
-	}
-	norm = math.Sqrt(norm)
-	if norm == 0 {
-		return q, 0
-	}
-
-	out := make([]float32, len(q))
-	var shift float64
-	for i := range q {
-		out[i] = float32(moved[i] / norm)
-		if len(streamMean) == len(q) {
-			shift += float64(streamMean[i]) * (float64(out[i]) - float64(q[i]))
-		}
-	}
-
-	return out, float32(shift)
+	return float32(line)
 }
 
 func dot(a, b []float32) float64 {
@@ -151,5 +189,6 @@ func dot(a, b []float32) float64 {
 	for i := range a {
 		s += float64(a[i]) * float64(b[i])
 	}
+
 	return s
 }

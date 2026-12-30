@@ -1,6 +1,8 @@
 // Package radar implements the news-monitoring module: topics, feeds,
-// subscriptions, crawled findings, and topic↔finding matches backed by
-// pgvector similarity search.
+// subscriptions, crawled findings, and the articles that belong to a topic.
+// Vectors in pgvector pick the articles worth reading for a topic, a judge
+// reads them and decides; see
+// docs/superpowers/specs/2026-12-29-radar-judge-design.md.
 package radar
 
 import (
@@ -9,12 +11,11 @@ import (
 )
 
 var (
-	ErrNotFound            = errors.New("not found")
-	ErrDuplicate           = errors.New("duplicate")
-	ErrFeedNotFound        = errors.New("feed not found")
-	ErrInvalidInput        = errors.New("invalid input")
-	ErrEmbedderUnavailable = errors.New("embedder unavailable")
-	ErrQuotaExceeded       = errors.New("quota exceeded")
+	ErrNotFound      = errors.New("not found")
+	ErrDuplicate     = errors.New("duplicate")
+	ErrFeedNotFound  = errors.New("feed not found")
+	ErrInvalidInput  = errors.New("invalid input")
+	ErrQuotaExceeded = errors.New("quota exceeded")
 )
 
 type Topic struct {
@@ -22,14 +23,17 @@ type Topic struct {
 	UserID      int64  `json:"user_id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
-	// MatchThreshold is the base the user sets; MatchCutoff is what findings
-	// are held to after the topic learned from the user's marks (LearnTopic).
-	MatchThreshold float32   `json:"match_threshold"`
-	MatchCutoff    float32   `json:"match_cutoff"`
-	IsActive       bool      `json:"is_active"`
-	HasEmbedding   bool      `json:"has_embedding"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	// Except describes what the topic leaves out, nil when nothing.
+	Except *string `json:"except"`
+	// Strictness is the judge's margin from which an article belongs to the
+	// topic: 0 to begin with, moved by the user's marks (see Learn).
+	Strictness float32 `json:"strictness"`
+	IsActive   bool    `json:"is_active"`
+	// Checking is true while the stored articles are still being read for the
+	// topic as it is described now.
+	Checking  bool      `json:"checking"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type Feed struct {
@@ -63,23 +67,21 @@ type Finding struct {
 	HasEmbedding bool       `json:"has_embedding"`
 }
 
-type Match struct {
-	ID         int64     `json:"id"`
-	TopicID    int64     `json:"topic_id"`
-	FindingID  int64     `json:"finding_id"`
-	Similarity float32   `json:"similarity"`
-	State      string    `json:"state"`
-	MatchedAt  time.Time `json:"matched_at"`
-}
+// Where an article stands with a topic.
+const (
+	StandingMatch  = "match"  // belongs to the topic
+	StandingMaybe  = "maybe"  // just below the topic's line
+	StandingHidden = "hidden" // was one of the above and is not any more
+)
 
 // DTOs ---------------------------------------------------------------------
 
 // CreateTopicRequest is the payload for POST /radar/topics. Name is optional:
 // when empty it is derived from the start of the description.
 type CreateTopicRequest struct {
-	Name           string   `json:"name,omitempty"`
-	Description    string   `json:"description"`
-	MatchThreshold *float32 `json:"match_threshold,omitempty"`
+	Name        string  `json:"name,omitempty"`
+	Description string  `json:"description"`
+	Except      *string `json:"except,omitempty"`
 	// Feedback holds the marks given in the topic preview before saving.
 	Feedback []TopicFeedback `json:"feedback,omitempty"`
 }
@@ -126,10 +128,11 @@ type SubscribeRequest struct {
 // Internal params ---------------------------------------------------------
 
 type CreateTopicParams struct {
-	UserID         int64
-	Name           string
-	Description    string
-	MatchThreshold float32
+	UserID      int64
+	Name        string
+	Description string
+	Except      *string
+	Feedback    []TopicFeedback
 }
 
 type AddFeedParams struct {
@@ -156,6 +159,8 @@ type TopicStats struct {
 	TotalCount  int        `json:"total_count"`
 	SourceCount int        `json:"source_count"`
 	LastMatchAt *time.Time `json:"last_match_at"`
+	// MaybeCount is how many articles stand just below the topic's line.
+	MaybeCount int `json:"maybe_count"`
 	// How many findings the user marked as about the topic and not.
 	MarkedRelevant   int `json:"marked_relevant"`
 	MarkedIrrelevant int `json:"marked_irrelevant"`
@@ -166,6 +171,9 @@ type TopicStats struct {
 type TopicWithStats struct {
 	Topic
 	Stats TopicStats `json:"stats"`
+	// LeftToCheck is how many stored articles are still to be read. Only a
+	// single topic carries it, and only while it is Checking.
+	LeftToCheck *int `json:"left_to_check,omitempty"`
 }
 
 // MatchFinding is the finding portion of a denormalized MatchView.
@@ -194,13 +202,16 @@ type FindingContent struct {
 	ReadingTimeSecs *int    `json:"reading_time_seconds"`
 }
 
-// MatchView is a Match denormalized with topic name and finding metadata.
-// Returned by GET /radar/matches.
+// MatchView is an article that belongs to a topic, or may belong to it, with
+// the topic's name and the finding's metadata. Returned by GET /radar/matches.
 type MatchView struct {
-	ID         int64     `json:"id"`
-	TopicID    int64     `json:"topic_id"`
-	TopicName  string    `json:"topic_name"`
-	Similarity float32   `json:"similarity"`
+	ID        int64  `json:"id"`
+	TopicID   int64  `json:"topic_id"`
+	TopicName string `json:"topic_name"`
+	Standing  string `json:"standing"`
+	// Confidence is how sure the judge is that the article is about the
+	// topic, from 0 to 1. Nil when it has not read the article.
+	Confidence *float32  `json:"confidence"`
 	State      string    `json:"state"`
 	MatchedAt  time.Time `json:"matched_at"`
 	// Verdict is the user's mark on the finding for this topic, if any.
@@ -210,11 +221,12 @@ type MatchView struct {
 
 // ListMatchesParams holds query parameters for GET /radar/matches.
 type ListMatchesParams struct {
-	UserID  int64
-	TopicID *int64  // nil = any topic owned by UserID
-	State   *string // nil = any state
-	Limit   int
-	Offset  int
+	UserID   int64
+	TopicID  *int64  // nil = any topic owned by UserID
+	State    *string // nil = any state
+	Standing string  // StandingMatch or StandingMaybe; "" = StandingMatch
+	Limit    int
+	Offset   int
 }
 
 // MatchList holds the paginated response for GET /radar/matches.
@@ -258,10 +270,11 @@ type FeedList struct {
 // UpdateTopicRequest is the payload for PATCH /radar/topics/{id}.
 // All fields are optional; only non-nil fields are updated.
 type UpdateTopicRequest struct {
-	Name           *string  `json:"name,omitempty"`
-	Description    *string  `json:"description,omitempty"`
-	MatchThreshold *float32 `json:"match_threshold,omitempty"`
-	IsActive       *bool    `json:"is_active,omitempty"`
+	Name        *string `json:"name,omitempty"`
+	Description *string `json:"description,omitempty"`
+	// Except replaces what the topic leaves out; an empty text removes it.
+	Except   *string `json:"except,omitempty"`
+	IsActive *bool   `json:"is_active,omitempty"`
 	// Feedback, when present, replaces the topic's marks; an empty list
 	// forgets them.
 	Feedback *[]TopicFeedback `json:"feedback,omitempty"`
@@ -269,37 +282,65 @@ type UpdateTopicRequest struct {
 
 // UpdateTopicParams is the store-level analogue of UpdateTopicRequest.
 type UpdateTopicParams struct {
-	Name           *string
-	Description    *string
-	MatchThreshold *float32
-	IsActive       *bool
+	Name        *string
+	Description *string
+	Except      *string
+	IsActive    *bool
+	Feedback    *[]TopicFeedback
 }
 
-// PreviewTopicRequest is the payload for POST /radar/topics/preview.
-// It carries the draft description the user is still typing; nothing is
-// persisted.
+// PreviewTopicRequest is the payload for POST /radar/topics/preview: the topic
+// as the user has described it so far.
 type PreviewTopicRequest struct {
-	Description string `json:"description"`
-	// Feedback holds the marks given so far; marked findings teach the draft
-	// topic, and those marked irrelevant are left out of the preview.
+	Description string  `json:"description"`
+	Except      *string `json:"except,omitempty"`
+	// Feedback holds the marks given so far. They move the draft's line the
+	// way they would move the topic's.
 	Feedback []TopicFeedback `json:"feedback,omitempty"`
 }
 
-// PreviewMatch is a finding scored against a draft topic. It mirrors the
-// shape of MatchView (similarity + finding) so clients can render previews
-// with the same components they use for real matches.
-type PreviewMatch struct {
-	Similarity float32      `json:"similarity"`
-	Finding    MatchFinding `json:"finding"`
+// How far the preview of a draft has got.
+const (
+	PreviewReading  = "reading"  // the draft has no vector yet: no rows
+	PreviewChecking = "checking" // rows are there, the judge is still reading
+	PreviewDone     = "done"
+)
+
+// Where a preview row stands, besides StandingMatch and StandingMaybe.
+const (
+	StandingNo       = "no"
+	StandingExcepted = "excepted" // about the topic, but also about its exception
+	StandingPending  = "pending"  // the judge has not read it yet
+)
+
+// TopicPreview is the response for POST /radar/topics/preview: the stored
+// articles closest to the draft, closest first. It answers at once with what
+// is known; until Status is PreviewDone the client asks again.
+type TopicPreview struct {
+	Status string       `json:"status"`
+	Items  []PreviewRow `json:"items"`
+	// Close is how many stored articles are close enough to be read for this
+	// topic once it is saved.
+	Close int `json:"close"`
+	// Line is the confidence from which an article is a match, 0 while Status
+	// is PreviewReading.
+	Line float32 `json:"line"`
 }
 
-// TopicPreview is the response for POST /radar/topics/preview. Threshold is
-// the cutoff the topic would be created with, after learning from the marks,
-// so the client can show which of the returned findings would actually have
-// become matches.
-type TopicPreview struct {
-	Items     []PreviewMatch `json:"items"`
-	Threshold float32        `json:"threshold"`
+// PreviewRow is one article in the preview of a draft.
+type PreviewRow struct {
+	Standing string `json:"standing"`
+	// Confidence is how sure the judge is that the article is about the
+	// topic, nil until it has read it.
+	Confidence *float32 `json:"confidence"`
+	// Far is true for an article that is among the closest there are but too
+	// far from the topic for the judge to read it.
+	Far bool `json:"far"`
+	// Rejected is true for an article that would not match, whatever the
+	// user's mark on this very article says. The dialog folds such rows away,
+	// and a row must not fold under the hand that marks it.
+	Rejected bool         `json:"rejected"`
+	Finding  MatchFinding `json:"finding"`
 }
 
 // UpdateMatchRequest is the payload for PATCH /radar/matches/{id}.
@@ -311,6 +352,10 @@ type UpdateMatchRequest struct {
 type RadarStatus struct {
 	LastSweepAt  *time.Time `json:"last_sweep_at"`
 	MaxUserFeeds int        `json:"max_user_feeds"`
+	// Preparing is how many articles from the user's feeds, as far back as
+	// topics look, have no vector yet and so cannot be found: a few after a
+	// crawl, thousands after an upgrade that changed the search model.
+	Preparing int `json:"preparing"`
 }
 
 // UpdateFeedRequest is the payload for PATCH /radar/feeds/{id} and

@@ -3,12 +3,14 @@ import { Link } from "react-router";
 import { toast } from "sonner";
 import { ApiError } from "@/shared/api/errors";
 import { Button } from "@/shared/ui/button";
+import { percent } from "../finding";
 import { useMatchQuery } from "../use-radar";
 import { useMarkMatchSeen, useSetTopicMark } from "../use-mutations";
 import type { MatchView, Verdict } from "../types";
 import { FindingArticle, ReaderError, ReaderSkeleton } from "./FindingArticle";
 
-/** Asks whether the match is about its topic; the answer teaches the topic. */
+/** Asks whether the match is about its topic; the answer moves the line between
+ * what the topic shows and what it doesn't. */
 function MatchVerdict({ match: m }: { match: MatchView }) {
   const setMark = useSetTopicMark();
   // Show the answer right away rather than after the match is read again.
@@ -35,6 +37,11 @@ function MatchVerdict({ match: m }: { match: MatchView }) {
       {verdict === null ? (
         <>
           <span className="label-sc text-ink-3">Is this about {m.topicName}?</span>
+          {m.confidence !== null && (
+            <span className="label-sc text-muted-foreground">
+              Radar says {percent(m.confidence)}
+            </span>
+          )}
           <div className="flex gap-2">
             <Button variant="outline" size="sm" onClick={() => mark("relevant")} disabled={setMark.isPending}>
               ✓ About it
@@ -52,7 +59,7 @@ function MatchVerdict({ match: m }: { match: MatchView }) {
       ) : (
         <>
           <span className="label-sc text-vermillion">
-            ✗ Hidden from {m.topicName}; articles that score as low go with it
+            ✗ Left out of {m.topicName}, which is stricter now
           </span>
           {undo}
         </>

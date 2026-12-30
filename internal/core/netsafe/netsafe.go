@@ -1,9 +1,9 @@
 // Package netsafe builds HTTP clients for fetching URLs that come from
 // outside: links in feeds, pages users save, images those pages declare.
-// Any of them can point at the server's own network, such as the database,
-// TEI, a router admin page or a cloud metadata endpoint at 169.254.169.254,
-// and the response would end up in front of the user. The clients built here
-// refuse to connect to such addresses.
+// Any of them can point at the server's own network, such as the database, the
+// model server, a router admin page or a cloud metadata endpoint at
+// 169.254.169.254, and the response would end up in front of the user. The
+// clients built here refuse to connect to such addresses.
 package netsafe
 
 import (

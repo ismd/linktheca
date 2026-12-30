@@ -29,6 +29,7 @@ import type {
   MatchFinding,
   RadarStatus,
   MatchState,
+  MatchFilters,
   TopicPreview,
   FeedListItem,
   TopicMark,
@@ -63,7 +64,8 @@ export type CreateTopicInput = {
   /** Omit to let the server derive the name from the description. */
   name?: string;
   description: string;
-  matchThreshold?: number;
+  /** What the topic leaves out. */
+  except?: string;
   /** Marks given in the preview before saving. */
   marks?: TopicMark[];
 };
@@ -71,7 +73,7 @@ export type CreateTopicInput = {
 export async function createTopic(input: CreateTopicInput): Promise<Topic> {
   const body: Record<string, unknown> = { description: input.description };
   if (input.name !== undefined) body.name = input.name;
-  if (input.matchThreshold !== undefined) body.match_threshold = input.matchThreshold;
+  if (input.except) body.except = input.except;
   if (input.marks?.length) body.feedback = feedbackBody(input.marks);
   const raw = await apiFetch<unknown>(`/radar/topics`, {
     method: "POST",
@@ -82,11 +84,15 @@ export async function createTopic(input: CreateTopicInput): Promise<Topic> {
 
 export type PreviewTopicInput = {
   description: string;
+  except?: string;
   marks?: TopicMark[];
 };
 
+/** What a topic would find, as far as Radar has read by now: ask again until
+ * the status is "done". */
 export async function previewTopic(input: PreviewTopicInput): Promise<TopicPreview> {
   const body: Record<string, unknown> = { description: input.description };
+  if (input.except) body.except = input.except;
   if (input.marks?.length) body.feedback = feedbackBody(input.marks);
   const raw = await apiFetch<unknown>(`/radar/topics/preview`, {
     method: "POST",
@@ -99,7 +105,8 @@ export async function previewTopic(input: PreviewTopicInput): Promise<TopicPrevi
 export type UpdateTopicInput = {
   name?: string;
   description?: string;
-  matchThreshold?: number;
+  /** An empty text removes the exception. */
+  except?: string;
   isActive?: boolean;
   /** Replaces the topic's marks; an empty list forgets them. */
   marks?: TopicMark[];
@@ -112,7 +119,7 @@ export async function updateTopic(
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
   if (input.description !== undefined) body.description = input.description;
-  if (input.matchThreshold !== undefined) body.match_threshold = input.matchThreshold;
+  if (input.except !== undefined) body.except = input.except;
   if (input.isActive !== undefined) body.is_active = input.isActive;
   if (input.marks !== undefined) body.feedback = feedbackBody(input.marks);
   const raw = await apiFetch<unknown>(`/radar/topics/${id}`, {
@@ -148,9 +155,7 @@ export async function deleteTopic(id: number): Promise<void> {
   await apiFetch<void>(`/radar/topics/${id}`, { method: "DELETE" });
 }
 
-export type ListMatchesArgs = {
-  topicId?: number;
-  state?: MatchState;
+export type ListMatchesArgs = MatchFilters & {
   limit: number;
   offset: number;
 };
@@ -161,6 +166,7 @@ function buildMatchesQuery(args: ListMatchesArgs): string {
   p.set("offset", String(args.offset));
   if (args.topicId !== undefined) p.set("topic_id", String(args.topicId));
   if (args.state) p.set("state", args.state);
+  if (args.standing) p.set("standing", args.standing);
   return p.toString();
 }
 

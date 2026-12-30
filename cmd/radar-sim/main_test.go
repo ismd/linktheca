@@ -7,92 +7,74 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ismd/linktheca/internal/radar"
 	"github.com/stretchr/testify/require"
 )
 
-func TestRenderScores_printsSimIDAndTitleInOrder(t *testing.T) {
+func render(t *testing.T, rows ...scoredFinding) string {
+	t.Helper()
 	var buf bytes.Buffer
-	renderScores(&buf, []scoredFinding{
-		{ID: 18, Title: new("Wolfenstein 3D for Gameboy"), Score: 0.7497},
-		{ID: 452, Title: new("WebAuthn и Passkeys"), Score: 0.5933},
-	}, nil)
-
-	out := buf.String()
-	require.Contains(t, out, "0.7497")
-	require.Contains(t, out, "18")
-	require.Contains(t, out, "score")
-	require.Contains(t, out, "cos")
-	require.Less(t, strings.Index(out, "Wolfenstein"), strings.Index(out, "WebAuthn"))
+	require.NoError(t, renderFindings(&buf, rows, nil))
+	return buf.String()
 }
 
-func TestRenderScores_showsTextSource(t *testing.T) {
-	var buf bytes.Buffer
-	renderScores(&buf, []scoredFinding{
-		{ID: 1, Title: new("downloaded"), Score: 0.7, HasPage: true},
-		{ID: 2, Title: new("summary only"), Score: 0.6},
-	}, nil)
+func TestRenderFindings(t *testing.T) {
+	found := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	out := render(t,
+		scoredFinding{ID: 18, Title: new("BlackArch in Docker"), Found: found, HasPage: true, Score: 0.41,
+			Margin: new(float32(2)), Standing: "match", Verdict: radar.VerdictRelevant},
+		scoredFinding{ID: 7, Title: new("Docker for beginners"), Found: found, Score: 0.25,
+			Margin: new(float32(1)), ExceptMargin: new(float32(0)), Standing: "hidden"},
+		scoredFinding{ID: 452, Title: nil, Found: found, Score: 0.1},
+	)
 
-	lines := strings.Split(buf.String(), "\n")
-	require.Contains(t, lines[0], "src")
-	require.Regexp(t, `\bpage\s+downloaded$`, lines[1])
-	require.Regexp(t, `\bfeed\s+summary only$`, lines[2])
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	require.Len(t, lines, 5)
+	require.Regexp(t, `^\s*score\s+judge\s+except\s+standing\s+found\s+id\s+src\s+title$`, lines[0])
+	require.Regexp(t, `0\.4100\s+88%\s+–\s+match ✓\s+2026-12-27\s+18\s+page\s+BlackArch in Docker$`, lines[1])
+	require.Regexp(t, `0\.2500\s+73%\s+50%\s+hidden\s+2026-12-27\s+7\s+feed\s+Docker for beginners$`, lines[2])
+	require.Contains(t, lines[3], "not read below 0.19")
+	require.Regexp(t, `0\.1000\s+–\s+–\s+–\s+2026-12-27\s+452\s+feed\s+\(no title\)$`, lines[4])
 }
 
-func TestRenderScores_untitledFinding(t *testing.T) {
-	var buf bytes.Buffer
-	renderScores(&buf, []scoredFinding{{ID: 3, Title: nil, Score: 0.5}}, nil)
-	require.Contains(t, buf.String(), "(no title)")
+func TestRenderFindings_cutoffAboveEverything(t *testing.T) {
+	out := render(t, scoredFinding{ID: 1, Title: new("below"), Score: 0.1}, scoredFinding{ID: 2, Title: new("further"), Score: 0})
+	require.Less(t, strings.Index(out, "not read below"), strings.Index(out, "below\n"))
+	require.Equal(t, 1, strings.Count(out, "not read below"))
 }
 
-func TestRenderScores_truncatesLongTitles(t *testing.T) {
-	var buf bytes.Buffer
-	renderScores(&buf, []scoredFinding{
-		{ID: 1, Title: new(strings.Repeat("я", 200)), Score: 0.5},
-	}, nil)
+func TestRenderFindings_noCutoffWhenEverythingIsClose(t *testing.T) {
+	require.NotContains(t, render(t, scoredFinding{ID: 1, Title: new("above"), Score: 0.8}), "not read below")
+}
 
-	out := buf.String()
+func TestRenderFindings_truncatesLongTitles(t *testing.T) {
+	out := render(t, scoredFinding{ID: 1, Title: new(strings.Repeat("я", 200)), Score: 0.5})
 	require.Contains(t, out, "…")
-	require.NotContains(t, out, strings.Repeat("я", titleWidth+1))
+	require.NotContains(t, out, strings.Repeat("я", titleWidth))
 }
 
-func TestRenderScores_drawsCutoffBetweenRows(t *testing.T) {
-	var buf bytes.Buffer
-	renderScores(&buf, []scoredFinding{
-		{ID: 1, Title: new("above"), Score: 0.60},
-		{ID: 2, Title: new("below"), Score: 0.50},
-	}, new(float32(0.55)))
-
-	out := buf.String()
-	cut := strings.Index(out, "threshold 0.5500")
-	require.NotEqual(t, -1, cut)
-	require.Less(t, strings.Index(out, "above"), cut)
-	require.Less(t, cut, strings.Index(out, "below"))
+func TestRenderFindings_empty(t *testing.T) {
+	require.Contains(t, render(t), "no findings with a vector")
 }
 
-func TestRenderScores_cutoffAboveEverything(t *testing.T) {
+func TestRenderTopics(t *testing.T) {
 	var buf bytes.Buffer
-	renderScores(&buf, []scoredFinding{
-		{ID: 1, Title: new("below"), Score: 0.40},
-	}, new(float32(0.55)))
+	renderTopics(&buf, []topicRow{
+		{ID: 3, OwnerEmail: "a@example.com", Name: "AI", Line: 1.2, Matches: 12, Maybes: 4, IsActive: true, HasVector: true, Checked: true},
+		{ID: 4, OwnerEmail: "a@example.com", Name: "New", IsActive: true},
+		{ID: 5, OwnerEmail: "a@example.com", Name: "Paused", HasVector: true},
+	})
 
-	out := buf.String()
-	require.Less(t, strings.Index(out, "threshold 0.5500"), strings.Index(out, "below"))
-}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	require.Regexp(t, `3\s+77%\s+12\s+4\s+AI\s+a@example\.com$`, lines[1])
+	require.Regexp(t, `4\s+50%\s+0\s+0\s+New\s+a@example\.com\s+\[no vector yet\]\s+\[reading stored articles\]$`, lines[2])
+	require.Regexp(t, `Paused\s+a@example\.com\s+\[inactive\]$`, lines[3])
 
-func TestRenderScores_noCutoffWhenEverythingMatches(t *testing.T) {
-	var buf bytes.Buffer
-	renderScores(&buf, []scoredFinding{
-		{ID: 1, Title: new("above"), Score: 0.80},
-	}, new(float32(0.55)))
-
-	require.NotContains(t, buf.String(), "threshold")
-}
-
-func TestRenderScores_empty(t *testing.T) {
-	var buf bytes.Buffer
-	renderScores(&buf, nil, nil)
-	require.Contains(t, buf.String(), "no findings with embeddings")
+	buf.Reset()
+	renderTopics(&buf, nil)
+	require.Contains(t, buf.String(), "no topics")
 }
 
 func TestRun_rejectsBadArgsBeforeTouchingTheDatabase(t *testing.T) {
@@ -102,22 +84,6 @@ func TestRun_rejectsBadArgsBeforeTouchingTheDatabase(t *testing.T) {
 	require.ErrorContains(t, err, "limit")
 }
 
-func TestParseArgs_helpRequested(t *testing.T) {
-	_, err := parseArgs([]string{"-h"})
-	require.ErrorIs(t, err, flag.ErrHelp)
-}
-
-func TestRun_helpPrintsUsageAndSucceeds(t *testing.T) {
-	var buf bytes.Buffer
-
-	require.NoError(t, run(context.Background(), []string{"-h"}, &buf))
-
-	out := buf.String()
-	require.Contains(t, out, "radar-sim")
-	require.Contains(t, out, "-topic")
-	require.Contains(t, out, "-subscribed")
-}
-
 func TestRun_requiresDSN(t *testing.T) {
 	t.Setenv("LINKTHECA_DB_DSN", "")
 
@@ -125,85 +91,51 @@ func TestRun_requiresDSN(t *testing.T) {
 	require.ErrorContains(t, err, "LINKTHECA_DB_DSN")
 }
 
-func TestParseArgs_query(t *testing.T) {
-	opts, err := parseArgs([]string{"-q", "webauthn passkeys"})
-	require.NoError(t, err)
-	require.Equal(t, modeQuery, opts.mode)
-	require.Equal(t, "webauthn passkeys", opts.query)
-	require.Equal(t, 20, opts.limit)
-	require.Nil(t, opts.threshold)
-}
-
-func TestParseArgs_topic(t *testing.T) {
-	opts, err := parseArgs([]string{"-topic", "7", "-limit", "5"})
-	require.NoError(t, err)
-	require.Equal(t, modeTopic, opts.mode)
-	require.Equal(t, int64(7), opts.topicID)
-	require.Equal(t, 5, opts.limit)
-}
-
-func TestParseArgs_listTopics(t *testing.T) {
-	opts, err := parseArgs([]string{"-topics"})
-	require.NoError(t, err)
-	require.Equal(t, modeListTopics, opts.mode)
-}
-
-func TestParseArgs_thresholdOverride(t *testing.T) {
-	opts, err := parseArgs([]string{"-topic", "1", "-threshold", "0.62"})
-	require.NoError(t, err)
-	require.NotNil(t, opts.threshold)
-	require.InDelta(t, 0.62, *opts.threshold, 0.0001)
-}
-
-func TestParseArgs_subscribedOnly(t *testing.T) {
-	opts, err := parseArgs([]string{"-topic", "1", "-subscribed"})
-	require.NoError(t, err)
-	require.True(t, opts.subscribedOnly)
-}
-
-func TestParseArgs_subscribedNeedsTopic(t *testing.T) {
-	_, err := parseArgs([]string{"-q", "text", "-subscribed"})
-	require.ErrorContains(t, err, "-subscribed")
-}
-
-func TestRenderTopics_showsThresholdAndEmbeddingState(t *testing.T) {
+func TestRun_helpPrintsUsageAndSucceeds(t *testing.T) {
 	var buf bytes.Buffer
-	renderTopics(&buf, []topicRow{
-		{ID: 3, OwnerEmail: "a@example.com", Name: "AI", MatchThreshold: 0.55, MatchCutoff: 0.61, IsActive: true, HasEmbedding: true},
-		{ID: 4, OwnerEmail: "a@example.com", Name: "Bare", MatchThreshold: 0.70, MatchCutoff: 0.70, IsActive: false, HasEmbedding: false},
-	})
+	require.NoError(t, run(context.Background(), []string{"-h"}, &buf))
+	for _, want := range []string{"radar-sim", "-topic", "-subscribed", "-judge", "LINKTHECA_RADAR_MODELS_URL", "From 0.19 on"} {
+		require.Contains(t, buf.String(), want)
+	}
 
-	out := buf.String()
-	require.Contains(t, out, "0.5500")
-	require.Contains(t, out, "0.6100", "the cutoff learned from marks is shown next to the threshold")
-	require.Contains(t, out, "a@example.com")
-	require.Contains(t, out, "AI")
-	require.Contains(t, out, "no embedding")
-	require.Contains(t, out, "inactive")
+	_, err := parseArgs([]string{"-h"})
+	require.ErrorIs(t, err, flag.ErrHelp)
 }
 
-func TestRenderTopics_empty(t *testing.T) {
-	var buf bytes.Buffer
-	renderTopics(&buf, nil)
-	require.Contains(t, buf.String(), "no topics")
+func TestParseArgs(t *testing.T) {
+	valid := map[string]options{
+		"-q=webauthn passkeys":          {mode: modeQuery, query: "webauthn passkeys", limit: 20},
+		"-q=Go -judge -limit=5":         {mode: modeQuery, query: "Go", judge: true, limit: 5},
+		"-topic=7 -subscribed -limit=5": {mode: modeTopic, topicID: 7, subscribedOnly: true, limit: 5},
+		"-topics":                       {mode: modeListTopics, limit: 20},
+	}
+	for line, want := range valid {
+		got, err := parseArgs(splitFlags(line))
+		require.NoError(t, err, line)
+		require.Equal(t, &want, got, line)
+	}
+
+	invalid := map[string]string{
+		"":                    "-q",
+		"-q=text -topic=3":    "exactly one",
+		"-q=text -limit=0":    "limit",
+		"-q=text -subscribed": "-subscribed",
+		"-topic=3 -judge":     "-judge",
+	}
+	for line, want := range invalid {
+		_, err := parseArgs(splitFlags(line))
+		require.ErrorContains(t, err, want, line)
+	}
 }
 
-func TestParseArgs_noModeIsError(t *testing.T) {
-	_, err := parseArgs(nil)
-	require.ErrorContains(t, err, "-q")
-}
-
-func TestParseArgs_conflictingModesIsError(t *testing.T) {
-	_, err := parseArgs([]string{"-q", "text", "-topic", "3"})
-	require.ErrorContains(t, err, "exactly one")
-}
-
-func TestParseArgs_nonPositiveLimitIsError(t *testing.T) {
-	_, err := parseArgs([]string{"-q", "text", "-limit", "0"})
-	require.ErrorContains(t, err, "limit")
-}
-
-func TestParseArgs_thresholdOutOfRangeIsError(t *testing.T) {
-	_, err := parseArgs([]string{"-q", "text", "-threshold", "1.5"})
-	require.ErrorContains(t, err, "threshold")
+// splitFlags splits a command line before every flag, so values may have
+// spaces.
+func splitFlags(line string) []string {
+	var out []string
+	for i, part := range strings.Split(" "+line, " -") {
+		if i > 0 {
+			out = append(out, "-"+part)
+		}
+	}
+	return out
 }

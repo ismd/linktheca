@@ -13,16 +13,16 @@ const rawTopic = (id: number, name: string, newCount: number) => ({
   user_id: 1,
   name,
   description: "D",
-  match_threshold: 0.55,
+  except: null,
   is_active: true,
-  has_embedding: true,
+  checking: false,
   created_at: "2026-05-01T10:00:00Z",
   updated_at: "2026-05-02T10:00:00Z",
   stats: {
     new_count: newCount,
     total_count: 10,
     source_count: 2,
-    last_match_at: null,
+    last_match_at: null, maybe_count: 0,
   },
 });
 
@@ -30,7 +30,7 @@ const rawMatch = (id: number, topicName: string) => ({
   id,
   topic_id: 1,
   topic_name: topicName,
-  similarity: 0.7,
+  standing: "match", confidence: 0.88,
   state: "new",
   matched_at: "2026-05-18T10:00:00Z",
   finding: {
@@ -183,6 +183,18 @@ describe("RadarInboxRoute", () => {
     renderAt("/radar");
 
     expect(await screen.findByText("Radar is disabled")).toBeInTheDocument();
+  });
+
+  it("says that many articles cannot be found yet", async () => {
+    stub({ topics: [rawTopic(1, "Rust", 1)], matches: [rawMatch(1, "Rust")] });
+    server.use(
+      http.get("/api/radar/status", () =>
+        HttpResponse.json({ last_sweep_at: null, preparing: 3214 }),
+      ),
+    );
+    renderAt("/radar");
+
+    expect(await screen.findByText(/preparing 3,214 articles/i)).toBeInTheDocument();
   });
 
   it("links to the topics page from the header", async () => {

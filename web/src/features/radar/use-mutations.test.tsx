@@ -27,9 +27,9 @@ function makeWrapper() {
 
 const rawTopic = (id: number, overrides: Record<string, unknown> = {}) => ({
   id, user_id: 1, name: `T${id}`, description: "D",
-  match_threshold: 0.55, is_active: true, has_embedding: true,
+  except: null, is_active: true, checking: false,
   created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
-  stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null },
+  stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null, maybe_count: 0 },
   ...overrides,
 });
 
@@ -57,12 +57,12 @@ describe("useCreateTopic", () => {
     );
   });
 
-  it("503 embedder_unavailable surfaces as ApiError with code", async () => {
+  it("a refusal surfaces as ApiError with its code", async () => {
     server.use(
       http.post("/api/radar/topics", () =>
         HttpResponse.json(
-          { error: "embedder_unavailable", message: "embedding service is unavailable" },
-          { status: 503 },
+          { error: "bad_request", message: "description must be at least 2 characters" },
+          { status: 400 },
         )),
     );
     const { wrapper } = makeWrapper();
@@ -76,8 +76,8 @@ describe("useCreateTopic", () => {
       }
     });
     expect(caught).toBeInstanceOf(ApiError);
-    expect((caught as ApiError).code).toBe("embedder_unavailable");
-    expect((caught as ApiError).status).toBe(503);
+    expect((caught as ApiError).code).toBe("bad_request");
+    expect((caught as ApiError).status).toBe(400);
   });
 });
 
@@ -176,10 +176,10 @@ function mapTopic(raw: ReturnType<typeof rawTopic>) {
     userId: raw.user_id,
     name: raw.name,
     description: raw.description,
-    matchThreshold: raw.match_threshold,
-    matchCutoff: raw.match_threshold,
+    except: raw.except,
     isActive: raw.is_active,
-    hasEmbedding: raw.has_embedding,
+    checking: raw.checking,
+    leftToCheck: null,
     createdAt: new Date(raw.created_at),
     updatedAt: new Date(raw.updated_at),
     stats: {
@@ -187,6 +187,7 @@ function mapTopic(raw: ReturnType<typeof rawTopic>) {
       totalCount: raw.stats.total_count,
       sourceCount: raw.stats.source_count,
       lastMatchAt: raw.stats.last_match_at ? new Date(raw.stats.last_match_at) : null,
+      maybeCount: raw.stats.maybe_count,
       markedRelevant: 0,
       markedIrrelevant: 0,
     },

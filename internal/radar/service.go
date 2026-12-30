@@ -4,40 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ismd/linktheca/internal/core/content"
-	"github.com/ismd/linktheca/internal/core/embeddings"
-	"github.com/pgvector/pgvector-go"
 )
-
-// defaultMatchThreshold is the match score (see Reference) a finding needs to
-// become a match. Picked leave-one-topic-out on 17 labeled topics, where one
-// threshold held for two-word topics and one-sentence descriptions alike, see
-// docs/superpowers/plans/2026-11-26-radar-hub-corrected-matching.md. Per-topic
-// match_threshold lets users tighten or loosen a topic.
-const defaultMatchThreshold = .18
-
-// previewLimit leaves room below the cutoff, so a mark that raises it shows
-// what drops out.
-const previewLimit = 10
 
 // maxTopicFeedback caps the marks one request may carry.
 const maxTopicFeedback = 200
 
-// streamMeanTTL is how long the stream's mean match vector is reused. It
-// moves with the mix of feeds, not with every finding.
-const streamMeanTTL = 10 * time.Minute
-
-// TopicEmbedText is the text a topic is embedded from. Only the description
-// takes part: the name is a display label, so renaming a topic never changes
-// what it matches.
-func TopicEmbedText(description string) string {
-	return description
-}
+// How long a topic and its exception may be, in characters. Names of things are
+// short: "Go", "F1".
+const (
+	minTopicRunes  = 2
+	maxTopicRunes  = 2000
+	maxExceptRunes = 500
+)
 
 const maxDerivedNameRunes = 60
 
@@ -70,16 +55,33 @@ func deriveTopicName(description string) string {
 	return strings.TrimRight(cut, " ,-–") + "…"
 }
 
-func validateTopicDescription(desc string) error {
-	if len(desc) < 10 || len(desc) > 2000 {
-		return fmt.Errorf("%w: description must be 10..2000 chars", ErrInvalidInput)
+// cleanDescription trims a topic's description and checks its length.
+func cleanDescription(desc string) (string, error) {
+	desc = strings.TrimSpace(desc)
+	if n := utf8.RuneCountInString(desc); n < minTopicRunes || n > maxTopicRunes {
+		return "", fmt.Errorf("%w: description must be %d..%d characters", ErrInvalidInput, minTopicRunes, maxTopicRunes)
 	}
-	return nil
+
+	return desc, nil
+}
+
+// cleanExcept trims what a topic leaves out and checks its length. It returns
+// an empty text for one that leaves out nothing, and nil when nothing was sent.
+func cleanExcept(except *string) (*string, error) {
+	if except == nil {
+		return nil, nil
+	}
+
+	text := strings.TrimSpace(*except)
+	if n := utf8.RuneCountInString(text); n != 0 && (n < minTopicRunes || n > maxExceptRunes) {
+		return nil, fmt.Errorf("%w: except must be %d..%d characters", ErrInvalidInput, minTopicRunes, maxExceptRunes)
+	}
+
+	return &text, nil
 }
 
 type StoreAPI interface {
 	CreateTopic(ctx context.Context, p CreateTopicParams) (*Topic, error)
-	UpdateTopicEmbedding(ctx context.Context, topicID int64, vec pgvector.Vector, m TopicModel) error
 	AddFeed(ctx context.Context, p AddFeedParams) (*Feed, error)
 	Subscribe(ctx context.Context, userID, feedID int64) (*Subscription, error)
 
@@ -88,55 +90,72 @@ type StoreAPI interface {
 	GetTopicWithStats(ctx context.Context, userID, topicID int64) (*TopicWithStats, error)
 	UpdateTopic(ctx context.Context, userID, topicID int64, p UpdateTopicParams) (*Topic, error)
 	DeleteTopic(ctx context.Context, userID, topicID int64) error
-	ListMatches(ctx context.Context, userID int64, p ListMatchesParams) ([]MatchView, int, error)
-	GetMatch(ctx context.Context, userID, matchID int64) (*MatchView, error)
+	ListMatches(ctx context.Context, userID int64, judge int16, p ListMatchesParams) ([]MatchView, int, error)
+	GetMatch(ctx context.Context, userID int64, judge int16, matchID int64) (*MatchView, error)
 	GetFinding(ctx context.Context, userID, findingID int64) (*MatchFinding, error)
 	UpdateMatchState(ctx context.Context, userID, matchID int64, state string) error
 	LastSweepAt(ctx context.Context, userID int64) (*time.Time, error)
 	ListFeeds(ctx context.Context, userID int64, p ListFeedsParams) ([]FeedListItem, int, error)
 	GetGlobalFeedByURL(ctx context.Context, url string) (*Feed, error)
 	CountUserFeeds(ctx context.Context, userID int64) (int, error)
-	PreviewFindings(ctx context.Context, userID int64, m TopicModel, exclude []int64, limit int) ([]PreviewMatch, error)
 	Unsubscribe(ctx context.Context, userID, feedID int64) error
 	UpdateFeed(ctx context.Context, feedID int64, owner *int64, p UpdateFeedParams) (*Feed, error)
 	DeleteFeed(ctx context.Context, feedID int64, owner *int64) error
 	SeedSubscriptions(ctx context.Context, userID int64) (int, error)
 
-	// Learning from the user's marks:
-	GetTopicLearnInput(ctx context.Context, topicID int64) (*TopicLearnInput, error)
-	ListTopicExamples(ctx context.Context, topicID int64) ([]Example, error)
-	FindingExamples(ctx context.Context, userID int64, feedback []TopicFeedback) ([]Example, error)
+	// Matching:
+	SettleTopic(ctx context.Context, topicID int64, reach Reach, learn func(Evidence) TopicModel) (changed bool, err error)
+	RecheckTopics(ctx context.Context, userID int64) ([]int64, error)
+	CountUnread(ctx context.Context, topicID int64, reach Reach) (int, error)
+	CountFindingsWithoutEmbedding(ctx context.Context, userID int64, since time.Time) (int, error)
+	AskQuestion(ctx context.Context, about string) (*Question, error)
+	DraftRows(ctx context.Context, d Draft, vec []float32, offset float32, reach Reach, limit int) ([]DraftRow, int, error)
+	ListMargins(ctx context.Context, questionID int64, judge int16, findingIDs []int64) (map[int64]float32, error)
+
+	// The user's marks:
 	SetTopicFeedback(ctx context.Context, userID, topicID, findingID int64, verdict string) error
-	ReplaceTopicFeedback(ctx context.Context, userID, topicID int64, feedback []TopicFeedback) error
 	DeleteTopicFeedback(ctx context.Context, userID, topicID, findingID int64) error
 	ListTopicFeedback(ctx context.Context, userID, topicID int64) ([]TopicFeedbackView, error)
-	StreamMean(ctx context.Context, sample int) ([]float32, error)
+}
+
+// Queue asks the workers for what needs a model. The site never waits for one:
+// it says what is to be read and shows what has been read so far.
+type Queue interface {
+	// CheckTopic has the stored articles read for a topic.
+	CheckTopic(ctx context.Context, topicID int64) error
+	// CheckDraft has the articles closest to a draft read.
+	CheckDraft(ctx context.Context, d Draft) error
 }
 
 // defaultMaxUserFeeds caps personal feeds per account. An open write endpoint
-// with no ceiling is a DoS vector for the crawler and for TEI.
+// with no ceiling is a DoS vector for the crawler and for the models.
 const defaultMaxUserFeeds = 20
+
+// defaultFresh is how long articles are fresh (see Reach).
+const defaultFresh = 14 * 24 * time.Hour
 
 type Service struct {
 	store        StoreAPI
-	embedder     embeddings.Client
-	reference    *Reference
+	queue        Queue
+	judge        int16
+	fresh        time.Duration
 	maxUserFeeds int
-
-	meanMu sync.Mutex
-	mean   []float32
-	meanAt time.Time
 }
 
 // ServiceOption tunes optional Service behaviour.
 type ServiceOption func(*Service)
 
-// WithReference shares the reference centroid with other users of it, so it is
-// embedded once per process. Without it the service embeds its own.
-func WithReference(r *Reference) ServiceOption {
+// WithJudge tells the service whose answers count: the judge the workers use.
+func WithJudge(j Judge) ServiceOption {
+	return func(s *Service) { s.judge = j.Version() }
+}
+
+// WithFresh sets how long articles are fresh (see Reach). The workers have to
+// use the same.
+func WithFresh(d time.Duration) ServiceOption {
 	return func(s *Service) {
-		if r != nil {
-			s.reference = r
+		if d > 0 {
+			s.fresh = d
 		}
 	}
 }
@@ -151,125 +170,56 @@ func WithMaxUserFeeds(n int) ServiceOption {
 	}
 }
 
-func NewService(store StoreAPI, embedder embeddings.Client, opts ...ServiceOption) *Service {
-	s := &Service{store: store, embedder: embedder, maxUserFeeds: defaultMaxUserFeeds}
+func NewService(store StoreAPI, queue Queue, opts ...ServiceOption) *Service {
+	s := &Service{
+		store:        store,
+		queue:        queue,
+		judge:        answersByJudge,
+		fresh:        defaultFresh,
+		maxUserFeeds: defaultMaxUserFeeds,
+	}
 	for _, opt := range opts {
 		opt(s)
-	}
-
-	if s.reference == nil {
-		s.reference = NewReference(embedder)
 	}
 
 	return s
 }
 
-// embedDescription embeds a topic description, wrapping a failure as
-// ErrEmbedderUnavailable.
-func (s *Service) embedDescription(ctx context.Context, description string) ([]float32, error) {
-	q, err := s.embedder.Embed(ctx, TopicEmbedText(description))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrEmbedderUnavailable, err)
-	}
-
-	return q, nil
+func (s *Service) reach() Reach {
+	return newReach(s.judge, s.fresh)
 }
 
-// learn builds a topic's model from its description embedding q, its
-// threshold and the findings marked for it (see LearnTopic).
-func (s *Service) learn(ctx context.Context, q []float32, threshold float32, examples []Example) (TopicModel, error) {
-	centroid, err := s.reference.Centroid(ctx)
-	if err != nil {
-		return TopicModel{}, fmt.Errorf("%w: %v", ErrEmbedderUnavailable, err)
-	}
-
-	var mean []float32
-	for _, e := range examples {
-		if e.Relevant {
-			if mean, err = s.streamMean(ctx); err != nil {
-				return TopicModel{}, err
-			}
-			break
-		}
-	}
-
-	return LearnTopic(q, centroid, mean, threshold, examples)
-}
-
-// streamMean returns the mean match vector of recent findings, refreshed
-// every streamMeanTTL. Nil while there are no findings.
-func (s *Service) streamMean(ctx context.Context) ([]float32, error) {
-	s.meanMu.Lock()
-	defer s.meanMu.Unlock()
-
-	if s.mean != nil && time.Since(s.meanAt) < streamMeanTTL {
-		return s.mean, nil
-	}
-
-	mean, err := s.store.StreamMean(ctx, streamMeanSample)
-	if err != nil {
-		return nil, err
-	}
-
-	if mean != nil {
-		s.mean, s.meanAt = mean, time.Now()
-	}
-
-	return mean, nil
-}
-
-// relearnTopic rebuilds a saved topic's model from its description embedding
-// and marks and stores both. q is the new embedding when the description
-// changed, nil to reuse the stored one. A topic never embedded has nothing to
-// learn yet: the nil model says so.
-func (s *Service) relearnTopic(ctx context.Context, topicID int64, q []float32) (*TopicModel, error) {
-	in, err := s.store.GetTopicLearnInput(ctx, topicID)
-	if err != nil {
-		return nil, err
-	}
-
-	if q == nil {
-		if in.Embedding == nil {
-			return nil, nil
-		}
-		q = in.Embedding.Slice()
-	}
-
-	examples, err := s.store.ListTopicExamples(ctx, topicID)
-	if err != nil {
-		return nil, err
-	}
-
-	model, err := s.learn(ctx, q, in.MatchThreshold, examples)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := s.store.UpdateTopicEmbedding(ctx, topicID, pgvector.NewVector(q), model); err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("save topic model: %w", err)
-	}
-
-	return &model, nil
-}
-
-// ReembedTopic embeds a topic's description again and relearns it from its
-// marks. For cmd/reembed-topics, after the way topics are embedded changed.
-func (s *Service) ReembedTopic(ctx context.Context, topicID int64) error {
-	in, err := s.store.GetTopicLearnInput(ctx, topicID)
-	if err != nil {
+// settle applies what is already known to a topic whose words or marks
+// changed, so the next request shows it, and has the rest read.
+func (s *Service) settle(ctx context.Context, topicID int64) error {
+	if _, err := s.store.SettleTopic(ctx, topicID, s.reach(), Learn); err != nil {
 		return err
 	}
 
-	q, err := s.embedDescription(ctx, in.Description)
+	s.wake(ctx, topicID)
+	return nil
+}
+
+// wake queues a check of a topic. Should that fail, the next sweep finds the
+// topic by itself, so the request does not fail with it.
+func (s *Service) wake(ctx context.Context, topicID int64) {
+	if err := s.queue.CheckTopic(ctx, topicID); err != nil {
+		slog.ErrorContext(ctx, "radar: queue topic check", "topic_id", topicID, "err", err)
+	}
+}
+
+// recheck has all topics of a user read the articles of a feed they just
+// subscribed to.
+func (s *Service) recheck(ctx context.Context, userID int64) {
+	ids, err := s.store.RecheckTopics(ctx, userID)
 	if err != nil {
-		return err
+		slog.ErrorContext(ctx, "radar: recheck topics", "user_id", userID, "err", err)
+		return
 	}
 
-	_, err = s.relearnTopic(ctx, topicID, q)
-	return err
+	for _, id := range ids {
+		s.wake(ctx, id)
+	}
 }
 
 // validateFeedback checks marks sent by a client and drops repeats of a
@@ -303,32 +253,29 @@ func validateFeedback(feedback []TopicFeedback) ([]TopicFeedback, error) {
 // MaxUserFeeds exposes the personal-feed quota so the UI can show "n / max".
 func (s *Service) MaxUserFeeds() int { return s.maxUserFeeds }
 
-// CreateTopic validates the request, persists the topic, and synchronously
-// computes its embedding. If the embedder is unavailable the topic stays in
-// the database without an embedding and is silently skipped by MatchFindingJob.
-// An empty name is derived from the start of the description.
+// CreateTopic saves a topic and has the stored articles read for it. What the
+// judge read while the topic was a draft counts at once. An empty name is
+// derived from the start of the description.
 func (s *Service) CreateTopic(ctx context.Context, userID int64, req CreateTopicRequest) (*Topic, error) {
 	name := strings.TrimSpace(req.Name)
-	desc := strings.TrimSpace(req.Description)
-
 	if len(name) > 200 {
 		return nil, fmt.Errorf("%w: name must be at most 200 chars", ErrInvalidInput)
 	}
 
-	if err := validateTopicDescription(desc); err != nil {
+	desc, err := cleanDescription(req.Description)
+	if err != nil {
 		return nil, err
 	}
-
 	if name == "" {
 		name = deriveTopicName(desc)
 	}
 
-	threshold := float32(defaultMatchThreshold)
-	if req.MatchThreshold != nil {
-		threshold = *req.MatchThreshold
-		if threshold < 0 || threshold > 1 {
-			return nil, fmt.Errorf("%w: match_threshold must be in [0,1]", ErrInvalidInput)
-		}
+	except, err := cleanExcept(req.Except)
+	if err != nil {
+		return nil, err
+	}
+	if except != nil && *except == "" {
+		except = nil
 	}
 
 	feedback, err := validateFeedback(req.Feedback)
@@ -337,30 +284,16 @@ func (s *Service) CreateTopic(ctx context.Context, userID int64, req CreateTopic
 	}
 
 	topic, err := s.store.CreateTopic(ctx, CreateTopicParams{
-		UserID: userID, Name: name, Description: desc, MatchThreshold: threshold,
+		UserID: userID, Name: name, Description: desc, Except: except, Feedback: feedback,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("create topic: %w", err)
-	}
-
-	if len(feedback) > 0 {
-		if err := s.store.ReplaceTopicFeedback(ctx, userID, topic.ID, feedback); err != nil {
-			return nil, err
-		}
-	}
-
-	q, err := s.embedDescription(ctx, desc)
-	if err != nil {
 		return nil, err
 	}
 
-	model, err := s.relearnTopic(ctx, topic.ID, q)
-	if err != nil {
+	if err := s.settle(ctx, topic.ID); err != nil {
 		return nil, err
 	}
 
-	topic.HasEmbedding = true
-	topic.MatchCutoff = model.Cutoff
 	return topic, nil
 }
 
@@ -426,7 +359,7 @@ func (s *Service) AddUserFeed(ctx context.Context, userID int64, req AddFeedRequ
 
 	switch existing, err := s.store.GetGlobalFeedByURL(ctx, url); {
 	case err == nil:
-		if _, err := s.store.Subscribe(ctx, userID, existing.ID); err != nil {
+		if _, err := s.Subscribe(ctx, userID, SubscribeRequest{FeedID: existing.ID}); err != nil {
 			return nil, err
 		}
 
@@ -460,12 +393,20 @@ func (s *Service) AddUserFeed(ctx context.Context, userID int64, req AddFeedRequ
 	return &AddFeedResult{Feed: feed, Created: true}, nil
 }
 
+// Subscribe adds a feed to the ones a user follows and has their topics read
+// what is already stored from it.
 func (s *Service) Subscribe(ctx context.Context, userID int64, req SubscribeRequest) (*Subscription, error) {
 	if req.FeedID <= 0 {
 		return nil, fmt.Errorf("%w: feed_id must be positive", ErrInvalidInput)
 	}
 
-	return s.store.Subscribe(ctx, userID, req.FeedID)
+	sub, err := s.store.Subscribe(ctx, userID, req.FeedID)
+	if err != nil {
+		return nil, err
+	}
+
+	s.recheck(ctx, userID)
+	return sub, nil
 }
 
 // ListTopics returns all topics of a user with aggregate match stats.
@@ -473,9 +414,21 @@ func (s *Service) ListTopics(ctx context.Context, userID int64) ([]TopicWithStat
 	return s.store.ListTopicsWithStats(ctx, userID)
 }
 
-// GetTopic returns a single topic with aggregate match stats, or ErrNotFound.
+// GetTopic returns a single topic with aggregate match stats and, while the
+// stored articles are still being read for it, how many are left.
 func (s *Service) GetTopic(ctx context.Context, userID, topicID int64) (*TopicWithStats, error) {
-	return s.store.GetTopicWithStats(ctx, userID, topicID)
+	topic, err := s.store.GetTopicWithStats(ctx, userID, topicID)
+	if err != nil || !topic.Checking {
+		return topic, err
+	}
+
+	left, err := s.store.CountUnread(ctx, topicID, s.reach())
+	if err != nil {
+		return nil, err
+	}
+
+	topic.LeftToCheck = &left
+	return topic, nil
 }
 
 // DeleteTopic removes a topic and CASCADEs its matches.
@@ -483,103 +436,63 @@ func (s *Service) DeleteTopic(ctx context.Context, userID, topicID int64) error 
 	return s.store.DeleteTopic(ctx, userID, topicID)
 }
 
-// UpdateTopic validates the patch, persists changed fields and marks, and
-// relearns the topic when its description, threshold or marks changed — a
-// new description is embedded first. Mirrors CreateTopic: embedder failure
-// leaves the topic's fields updated and its model stale, and returns
-// ErrEmbedderUnavailable. The caller can retry with the same payload.
+// UpdateTopic applies a partial patch and brings the topic in line with it.
+// A topic described in other words has the stored articles read again.
 func (s *Service) UpdateTopic(ctx context.Context, userID, topicID int64, req UpdateTopicRequest) (*Topic, error) {
-	p := UpdateTopicParams{
-		Name: req.Name, Description: req.Description,
-		MatchThreshold: req.MatchThreshold, IsActive: req.IsActive,
-	}
-	fieldsChanged := p.Name != nil || p.Description != nil || p.MatchThreshold != nil || p.IsActive != nil
-
-	if !fieldsChanged && req.Feedback == nil {
+	p := UpdateTopicParams{IsActive: req.IsActive}
+	if req.Name == nil && req.Description == nil && req.Except == nil && req.IsActive == nil && req.Feedback == nil {
 		return nil, fmt.Errorf("%w: no fields to update", ErrInvalidInput)
 	}
 
-	var feedback []TopicFeedback
-	if req.Feedback != nil {
-		var err error
-		if feedback, err = validateFeedback(*req.Feedback); err != nil {
-			return nil, err
-		}
-	}
-
-	if p.Name != nil {
-		n := strings.TrimSpace(*p.Name)
-		if n == "" || len(n) > 200 {
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if name == "" || len(name) > 200 {
 			return nil, fmt.Errorf("%w: name must be 1..200 chars", ErrInvalidInput)
 		}
-		p.Name = &n
-	}
-	if p.Description != nil {
-		d := strings.TrimSpace(*p.Description)
-		if err := validateTopicDescription(d); err != nil {
-			return nil, err
-		}
-		p.Description = &d
-	}
-	if p.MatchThreshold != nil {
-		if *p.MatchThreshold < 0 || *p.MatchThreshold > 1 {
-			return nil, fmt.Errorf("%w: match_threshold must be in [0,1]", ErrInvalidInput)
-		}
+		p.Name = &name
 	}
 
-	topic, err := s.updateTopicFields(ctx, userID, topicID, p, fieldsChanged)
-	if err != nil {
+	if req.Description != nil {
+		desc, err := cleanDescription(*req.Description)
+		if err != nil {
+			return nil, err
+		}
+		p.Description = &desc
+	}
+
+	var err error
+	if p.Except, err = cleanExcept(req.Except); err != nil {
 		return nil, err
 	}
 
 	if req.Feedback != nil {
-		if err := s.store.ReplaceTopicFeedback(ctx, userID, topicID, feedback); err != nil {
+		feedback, err := validateFeedback(*req.Feedback)
+		if err != nil {
 			return nil, err
 		}
+		p.Feedback = &feedback
 	}
 
-	if p.Description == nil && p.MatchThreshold == nil && req.Feedback == nil {
+	topic, err := s.store.UpdateTopic(ctx, userID, topicID, p)
+	if err != nil {
+		return nil, err
+	}
+
+	// A new name changes nothing about what the topic finds.
+	if p.Description == nil && p.Except == nil && p.IsActive == nil && p.Feedback == nil {
 		return topic, nil
 	}
 
-	var q []float32
-	if p.Description != nil {
-		if q, err = s.embedDescription(ctx, topic.Description); err != nil {
-			return nil, err
-		}
-	}
-
-	model, err := s.relearnTopic(ctx, topic.ID, q)
-	if err != nil {
+	if err := s.settle(ctx, topicID); err != nil {
 		return nil, err
-	}
-
-	if model != nil {
-		topic.HasEmbedding = true
-		topic.MatchCutoff = model.Cutoff
 	}
 
 	return topic, nil
 }
 
-// updateTopicFields saves the topic's own fields, or only checks the topic is
-// the user's when the patch carries marks alone.
-func (s *Service) updateTopicFields(ctx context.Context, userID, topicID int64, p UpdateTopicParams, changed bool) (*Topic, error) {
-	if changed {
-		return s.store.UpdateTopic(ctx, userID, topicID, p)
-	}
-
-	t, err := s.store.GetTopicWithStats(ctx, userID, topicID)
-	if err != nil {
-		return nil, err
-	}
-
-	return &t.Topic, nil
-}
-
 // SetTopicFeedback records the user's verdict on a finding for one of their
-// topics and relearns the topic. A finding marked irrelevant leaves the
-// topic's matches until the mark is taken back.
+// topics. It decides about that finding and moves the topic's line, so others
+// near the line may come or go with it.
 func (s *Service) SetTopicFeedback(ctx context.Context, userID, topicID, findingID int64, verdict string) error {
 	if findingID <= 0 {
 		return fmt.Errorf("%w: finding id must be positive", ErrInvalidInput)
@@ -592,19 +505,17 @@ func (s *Service) SetTopicFeedback(ctx context.Context, userID, topicID, finding
 		return err
 	}
 
-	_, err := s.relearnTopic(ctx, topicID, nil)
-	return err
+	return s.settle(ctx, topicID)
 }
 
 // DeleteTopicFeedback takes back the user's verdict on a finding for one of
-// their topics and relearns the topic.
+// their topics.
 func (s *Service) DeleteTopicFeedback(ctx context.Context, userID, topicID, findingID int64) error {
 	if err := s.store.DeleteTopicFeedback(ctx, userID, topicID, findingID); err != nil {
 		return err
 	}
 
-	_, err := s.relearnTopic(ctx, topicID, nil)
-	return err
+	return s.settle(ctx, topicID)
 }
 
 // ListTopicFeedback returns the marks on one of the user's topics.
@@ -616,53 +527,107 @@ func (s *Service) ListTopicFeedback(ctx context.Context, userID, topicID int64) 
 	return s.store.ListTopicFeedback(ctx, userID, topicID)
 }
 
-// PreviewTopic scores the subscribed findings against a draft description and
-// the marks given so far, learned exactly the way CreateTopic would learn
-// them. Findings marked irrelevant are left out.
+// PreviewTopic shows the stored articles closest to a draft and what the judge
+// says about them so far, and has the rest read. It answers at once: the
+// client asks again until the preview is done. The judge starts once the draft
+// has stayed the same for a moment, so it does not read for half a word.
 func (s *Service) PreviewTopic(ctx context.Context, userID int64, req PreviewTopicRequest) (*TopicPreview, error) {
-	desc := strings.TrimSpace(req.Description)
-
-	if err := validateTopicDescription(desc); err != nil {
+	desc, err := cleanDescription(req.Description)
+	if err != nil {
 		return nil, err
 	}
-
+	except, err := cleanExcept(req.Except)
+	if err != nil {
+		return nil, err
+	}
 	feedback, err := validateFeedback(req.Feedback)
 	if err != nil {
 		return nil, err
 	}
 
-	q, err := s.embedDescription(ctx, desc)
+	question, err := s.store.AskQuestion(ctx, desc)
 	if err != nil {
 		return nil, err
 	}
+	draft := Draft{UserID: userID, QuestionID: question.ID}
+	settled := question.Settled
+	if except != nil && *except != "" {
+		q, err := s.store.AskQuestion(ctx, *except)
+		if err != nil {
+			return nil, err
+		}
+		draft.ExceptID = q.ID
+		settled = settled && q.Settled
+	}
 
-	examples, err := s.store.FindingExamples(ctx, userID, feedback)
+	preview := &TopicPreview{Status: PreviewReading, Items: []PreviewRow{}}
+	if question.Vec == nil {
+		return preview, s.queue.CheckDraft(ctx, draft)
+	}
+
+	vec, offset := LearnVector(question.Vec, nil)
+	rows, near, err := s.store.DraftRows(ctx, draft, vec, offset, s.reach(), previewLimit)
 	if err != nil {
 		return nil, err
 	}
-
-	model, err := s.learn(ctx, q, defaultMatchThreshold, examples)
+	ids, _ := splitFeedback(feedback)
+	margins, err := s.store.ListMargins(ctx, question.ID, s.judge, ids)
 	if err != nil {
 		return nil, err
 	}
+	line := draftLine(feedback, margins, 0)
 
-	exclude := []int64{}
+	verdicts := make(map[int64]string, len(feedback))
 	for _, f := range feedback {
-		if f.Verdict == VerdictIrrelevant {
-			exclude = append(exclude, f.FindingID)
+		verdicts[f.FindingID] = f.Verdict
+	}
+
+	preview.Status, preview.Close, preview.Line = PreviewDone, near, Confidence(line)
+	for _, r := range rows {
+		row := PreviewRow{
+			Standing:   r.standing(draft, line),
+			Confidence: confidenceOf(r.Margin),
+			Far:        r.far(),
+			Finding:    r.Finding,
+		}
+		if row.Standing == StandingPending {
+			preview.Status = PreviewChecking
+		}
+		row.Rejected = row.Standing == StandingNo
+		if verdict, marked := verdicts[r.Finding.ID]; marked {
+			row.Rejected = r.standing(draft, draftLine(feedback, margins, r.Finding.ID)) == StandingNo
+			row.Standing = StandingNo
+			if verdict == VerdictRelevant {
+				row.Standing = StandingMatch
+			}
+		}
+		preview.Items = append(preview.Items, row)
+	}
+
+	if preview.Status == PreviewChecking && settled {
+		return preview, s.queue.CheckDraft(ctx, draft)
+	}
+
+	return preview, nil
+}
+
+// draftLine is where the marks given in the dialog put a draft's line, the mark
+// on the finding except aside. margins are the judge's answers about the marked
+// findings it has read.
+func draftLine(feedback []TopicFeedback, margins map[int64]float32, except int64) float32 {
+	marks := make([]Mark, 0, len(feedback))
+	for _, f := range feedback {
+		if m, ok := margins[f.FindingID]; ok && f.FindingID != except {
+			marks = append(marks, Mark{Relevant: f.Verdict == VerdictRelevant, Margin: &m})
 		}
 	}
 
-	items, err := s.store.PreviewFindings(ctx, userID, model, exclude, previewLimit)
-	if err != nil {
-		return nil, fmt.Errorf("preview findings: %w", err)
-	}
-
-	return &TopicPreview{Items: items, Threshold: model.Cutoff}, nil
+	return lineOf(marks)
 }
 
 // ListMatches returns paginated matches for a user, optionally filtered by
-// topic and/or state. Clamps Limit to [1,100] (default 50) and Offset to >=0.
+// topic and/or state, or what may belong to their topics when Standing asks for
+// it. Clamps Limit to [1,100] (default 50) and Offset to >=0.
 func (s *Service) ListMatches(ctx context.Context, p ListMatchesParams) (*MatchList, error) {
 	if p.Limit <= 0 || p.Limit > 100 {
 		if p.Limit > 100 {
@@ -675,7 +640,11 @@ func (s *Service) ListMatches(ctx context.Context, p ListMatchesParams) (*MatchL
 		p.Offset = 0
 	}
 
-	items, total, err := s.store.ListMatches(ctx, p.UserID, p)
+	if p.Standing == "" {
+		p.Standing = StandingMatch
+	}
+
+	items, total, err := s.store.ListMatches(ctx, p.UserID, s.judge, p)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +662,7 @@ func (s *Service) SetMatchState(ctx context.Context, userID, matchID int64, stat
 // GetMatch returns a single denormalized match owned by the user.
 // The article HTML is sanitized here: the frontend renders it as is.
 func (s *Service) GetMatch(ctx context.Context, userID, matchID int64) (*MatchView, error) {
-	mv, err := s.store.GetMatch(ctx, userID, matchID)
+	mv, err := s.store.GetMatch(ctx, userID, s.judge, matchID)
 	if err != nil {
 		return nil, err
 	}
@@ -733,6 +702,12 @@ func sanitizeFindingContent(f *MatchFinding) {
 // subscribed feeds, or nil if there are no subscriptions.
 func (s *Service) LastSweep(ctx context.Context, userID int64) (*time.Time, error) {
 	return s.store.LastSweepAt(ctx, userID)
+}
+
+// Preparing returns how many articles from the user's feeds cannot be
+// found yet, because the search model has not got to them.
+func (s *Service) Preparing(ctx context.Context, userID int64) (int, error) {
+	return s.store.CountFindingsWithoutEmbedding(ctx, userID, s.reach().Since)
 }
 
 // ListFeeds returns the instance feed catalog with the caller's subscription

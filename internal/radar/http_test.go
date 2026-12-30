@@ -4,16 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/ismd/linktheca/internal/core/embeddings"
 	"github.com/ismd/linktheca/internal/radar"
 	"github.com/stretchr/testify/require"
 )
@@ -33,7 +30,7 @@ func withRouteID(ctx context.Context, id string) context.Context {
 
 func TestHTTP_CreateTopic_201(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	body, _ := json.Marshal(radar.CreateTopicRequest{
@@ -49,12 +46,12 @@ func TestHTTP_CreateTopic_201(t *testing.T) {
 	var got radar.Topic
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&got))
 	require.Equal(t, "AI", got.Name)
-	require.True(t, got.HasEmbedding)
+	require.True(t, got.Checking)
 }
 
 func TestHTTP_CreateTopic_400_BadJSON(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodPost, "/radar/topics",
@@ -67,30 +64,15 @@ func TestHTTP_CreateTopic_400_BadJSON(t *testing.T) {
 
 func TestHTTP_CreateTopic_400_Validation(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
-	body, _ := json.Marshal(radar.CreateTopicRequest{Name: "", Description: "short"})
+	body, _ := json.Marshal(radar.CreateTopicRequest{Name: "", Description: "x"})
 	req := httptest.NewRequest(http.MethodPost, "/radar/topics", bytes.NewReader(body))
 	req = req.WithContext(userOnlyContext(req.Context(), 1, false))
 	rec := httptest.NewRecorder()
 	h.CreateTopicHandler()(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-}
-
-func TestHTTP_CreateTopic_503_EmbedderDown(t *testing.T) {
-	store := newMockStore()
-	svc := radar.NewService(store, &errEmbedder{err: errors.New("connection refused")})
-	h := radar.NewHTTP(svc)
-
-	body, _ := json.Marshal(radar.CreateTopicRequest{
-		Name: "x", Description: "ten chars long enough",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/radar/topics", bytes.NewReader(body))
-	req = req.WithContext(userOnlyContext(req.Context(), 1, false))
-	rec := httptest.NewRecorder()
-	h.CreateTopicHandler()(rec, req)
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
 func TestHTTP_DisabledHandler_403(t *testing.T) {
@@ -103,7 +85,7 @@ func TestHTTP_DisabledHandler_403(t *testing.T) {
 
 func TestHTTP_AddGlobalFeed_201(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	body, _ := json.Marshal(radar.AddFeedRequest{URL: "https://news.ycombinator.com/rss"})
@@ -121,7 +103,7 @@ func TestHTTP_AddGlobalFeed_201(t *testing.T) {
 
 func TestHTTP_AddGlobalFeed_409_Duplicate(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	body, _ := json.Marshal(radar.AddFeedRequest{URL: "https://dup.example/f"})
@@ -140,7 +122,7 @@ func TestHTTP_AddGlobalFeed_409_Duplicate(t *testing.T) {
 
 func TestHTTP_Subscribe_201(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	feed, _ := svc.AddGlobalFeed(context.Background(), radar.AddFeedRequest{URL: "https://s.example/f"})
@@ -159,7 +141,7 @@ func TestHTTP_Subscribe_201(t *testing.T) {
 
 func TestHTTP_Subscribe_404_FeedMissing(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	body, _ := json.Marshal(radar.SubscribeRequest{FeedID: 12345})
@@ -175,7 +157,7 @@ func TestHTTP_ListTopics_200(t *testing.T) {
 	store.listTopicsResult = []radar.TopicWithStats{
 		{Topic: radar.Topic{ID: 1, Name: "A"}},
 	}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/topics", nil)
@@ -195,7 +177,7 @@ func TestHTTP_ListTopics_200(t *testing.T) {
 func TestHTTP_GetTopic_200(t *testing.T) {
 	store := newMockStore()
 	store.getTopicResult = &radar.TopicWithStats{Topic: radar.Topic{ID: 7, Name: "X"}}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/topics/7", nil)
@@ -210,7 +192,7 @@ func TestHTTP_GetTopic_200(t *testing.T) {
 func TestHTTP_GetTopic_404(t *testing.T) {
 	store := newMockStore()
 	store.getTopicErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/topics/7", nil)
@@ -222,7 +204,7 @@ func TestHTTP_GetTopic_404(t *testing.T) {
 
 func TestHTTP_GetTopic_400_badID(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/topics/abc", nil)
@@ -235,7 +217,7 @@ func TestHTTP_GetTopic_400_badID(t *testing.T) {
 func TestHTTP_UpdateTopic_200(t *testing.T) {
 	store := newMockStore()
 	store.updateTopicResult = &radar.Topic{ID: 7, Name: "renamed", IsActive: true}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	name := "renamed"
@@ -253,7 +235,7 @@ func TestHTTP_UpdateTopic_200(t *testing.T) {
 
 func TestHTTP_UpdateTopic_400_emptyPatch(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodPatch, "/radar/topics/7", strings.NewReader(`{}`))
@@ -266,7 +248,7 @@ func TestHTTP_UpdateTopic_400_emptyPatch(t *testing.T) {
 func TestHTTP_UpdateTopic_404(t *testing.T) {
 	store := newMockStore()
 	store.updateTopicErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	name := "renamed"
@@ -280,7 +262,7 @@ func TestHTTP_UpdateTopic_404(t *testing.T) {
 
 func TestHTTP_DeleteTopic_204(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodDelete, "/radar/topics/7", nil)
@@ -293,7 +275,7 @@ func TestHTTP_DeleteTopic_204(t *testing.T) {
 func TestHTTP_DeleteTopic_404(t *testing.T) {
 	store := newMockStore()
 	store.deleteTopicErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodDelete, "/radar/topics/7", nil)
@@ -307,10 +289,10 @@ func TestHTTP_ListMatches_200_filters(t *testing.T) {
 	store := newMockStore()
 	store.listMatchesResult = []radar.MatchView{{ID: 1, TopicID: 7, State: "new"}}
 	store.listMatchesTotal = 1
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
-	req := httptest.NewRequest(http.MethodGet, "/radar/matches?topic_id=7&state=new&limit=10", nil)
+	req := httptest.NewRequest(http.MethodGet, "/radar/matches?topic_id=7&state=new&standing=maybe&limit=10", nil)
 	req = req.WithContext(userOnlyContext(req.Context(), 1, false))
 	rec := httptest.NewRecorder()
 	h.ListMatchesHandler()(rec, req)
@@ -320,13 +302,14 @@ func TestHTTP_ListMatches_200_filters(t *testing.T) {
 	require.Equal(t, int64(7), *store.listMatchesParams.TopicID)
 	require.NotNil(t, store.listMatchesParams.State)
 	require.Equal(t, "new", *store.listMatchesParams.State)
+	require.Equal(t, radar.StandingMaybe, store.listMatchesParams.Standing)
 	require.Equal(t, 10, store.listMatchesParams.Limit)
 }
 
 func TestHTTP_ListMatches_200_noFilters(t *testing.T) {
 	store := newMockStore()
 	store.listMatchesResult = []radar.MatchView{}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/matches", nil)
@@ -340,21 +323,21 @@ func TestHTTP_ListMatches_200_noFilters(t *testing.T) {
 	require.Equal(t, 50, store.listMatchesParams.Limit) // service default
 }
 
-func TestHTTP_ListMatches_400_badTopicID(t *testing.T) {
-	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-	h := radar.NewHTTP(svc)
+func TestHTTP_ListMatches_400(t *testing.T) {
+	h := radar.NewHTTP(radar.NewService(newMockStore(), &fakeQueue{}))
 
-	req := httptest.NewRequest(http.MethodGet, "/radar/matches?topic_id=abc", nil)
-	req = req.WithContext(userOnlyContext(req.Context(), 1, false))
-	rec := httptest.NewRecorder()
-	h.ListMatchesHandler()(rec, req)
-	require.Equal(t, http.StatusBadRequest, rec.Code)
+	for _, query := range []string{"topic_id=abc", "state=read", "standing=hidden"} {
+		req := httptest.NewRequest(http.MethodGet, "/radar/matches?"+query, nil)
+		req = req.WithContext(userOnlyContext(req.Context(), 1, false))
+		rec := httptest.NewRecorder()
+		h.ListMatchesHandler()(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, query)
+	}
 }
 
 func TestHTTP_UpdateMatch_200(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	body, _ := json.Marshal(radar.UpdateMatchRequest{State: "seen"})
@@ -368,7 +351,7 @@ func TestHTTP_UpdateMatch_200(t *testing.T) {
 
 func TestHTTP_UpdateMatch_400_badEnum(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	body, _ := json.Marshal(radar.UpdateMatchRequest{State: "archived"})
@@ -382,7 +365,7 @@ func TestHTTP_UpdateMatch_400_badEnum(t *testing.T) {
 func TestHTTP_UpdateMatch_404(t *testing.T) {
 	store := newMockStore()
 	store.updateMatchErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	body, _ := json.Marshal(radar.UpdateMatchRequest{State: "seen"})
@@ -397,9 +380,9 @@ func TestHTTP_GetMatch_ok(t *testing.T) {
 	store := newMockStore()
 	store.getMatchResult = &radar.MatchView{
 		ID: 42, TopicID: 7, TopicName: "T",
-		Similarity: 0.7, State: "new", MatchedAt: time.Now(),
+		Standing: radar.StandingMatch, State: "new", MatchedAt: time.Now(),
 	}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/matches/42", nil)
@@ -409,11 +392,12 @@ func TestHTTP_GetMatch_ok(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Contains(t, rec.Body.String(), `"id":42`)
+	require.Contains(t, rec.Body.String(), `"confidence":null`)
 }
 
 func TestHTTP_GetMatch_badID(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/matches/abc", nil)
@@ -426,7 +410,7 @@ func TestHTTP_GetMatch_badID(t *testing.T) {
 func TestHTTP_GetMatch_notFound(t *testing.T) {
 	store := newMockStore()
 	store.getMatchErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/matches/42", nil)
@@ -443,7 +427,7 @@ func TestHTTP_GetFinding_ok(t *testing.T) {
 		ID: 100, FeedID: 5, URL: "https://x.example/a", Title: &title,
 		DiscoveredAt: time.Now(),
 	}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/findings/100", nil)
@@ -459,7 +443,7 @@ func TestHTTP_GetFinding_ok(t *testing.T) {
 
 func TestHTTP_GetFinding_badID(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/findings/abc", nil)
@@ -472,7 +456,7 @@ func TestHTTP_GetFinding_badID(t *testing.T) {
 func TestHTTP_GetFinding_notFound(t *testing.T) {
 	store := newMockStore()
 	store.getFindingErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/findings/100", nil)
@@ -486,7 +470,8 @@ func TestHTTP_Status_200_withLastSweep(t *testing.T) {
 	store := newMockStore()
 	when := time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC)
 	store.lastSweepResult = &when
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	store.preparing = 41
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/status", nil)
@@ -498,11 +483,12 @@ func TestHTTP_Status_200_withLastSweep(t *testing.T) {
 	var body radar.RadarStatus
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&body))
 	require.NotNil(t, body.LastSweepAt)
+	require.Equal(t, 41, body.Preparing)
 }
 
 func TestHTTP_Status_200_null(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/status", nil)
@@ -524,7 +510,7 @@ func TestHTTP_ListFeeds_200(t *testing.T) {
 		FindingCount: 1,
 	}}
 	store.listFeedsTotal = 1
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/feeds?limit=10", nil)
@@ -536,16 +522,14 @@ func TestHTTP_ListFeeds_200(t *testing.T) {
 
 func TestHTTP_PreviewTopic_200(t *testing.T) {
 	store := newMockStore()
-	store.previewResult = []radar.PreviewMatch{
-		{Similarity: 0.77, Finding: radar.MatchFinding{ID: 9, URL: "https://x.example/a"}},
-	}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-	h := radar.NewHTTP(svc)
+	store.questions["Rust"] = &radar.Question{ID: 5, Vec: unitVec(1).Slice()}
+	store.draftRows = []radar.DraftRow{draftRow(9, 0.77, new(float32(0.5)), nil), draftRow(10, 0.7, new(float32(0.1)), nil)}
+	store.draftClose = 2
+	store.margins = map[int64]float32{10: 0.1}
+	h := radar.NewHTTP(radar.NewService(store, &fakeQueue{}))
 
-	body, _ := json.Marshal(radar.PreviewTopicRequest{
-		Description: "machine learning research and products",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/radar/topics/preview", bytes.NewReader(body))
+	body := `{"description":"Rust","feedback":[{"finding_id":10,"verdict":"irrelevant"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/radar/topics/preview", strings.NewReader(body))
 	req = req.WithContext(userOnlyContext(req.Context(), 7, false))
 	rec := httptest.NewRecorder()
 
@@ -554,15 +538,15 @@ func TestHTTP_PreviewTopic_200(t *testing.T) {
 
 	var got radar.TopicPreview
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&got))
-	require.Len(t, got.Items, 1)
-	require.Equal(t, float32(0.77), got.Items[0].Similarity)
-	require.Equal(t, float32(0.18), got.Threshold)
-	require.Equal(t, int64(7), store.previewUserID)
+	require.Equal(t, radar.PreviewDone, got.Status)
+	require.Equal(t, 2, got.Close)
+	require.Equal(t, []string{"maybe", "no"}, rowStandings(&got), "✗ on one row moves the line past the other")
+	require.Equal(t, radar.Draft{UserID: 7, QuestionID: 5}, store.draft)
 }
 
 func TestHTTP_PreviewTopic_400_BadJSON(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodPost, "/radar/topics/preview",
@@ -575,28 +559,15 @@ func TestHTTP_PreviewTopic_400_BadJSON(t *testing.T) {
 
 func TestHTTP_PreviewTopic_400_ShortDescription(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
-	body, _ := json.Marshal(radar.PreviewTopicRequest{Description: "short"})
+	body, _ := json.Marshal(radar.PreviewTopicRequest{Description: "x"})
 	req := httptest.NewRequest(http.MethodPost, "/radar/topics/preview", bytes.NewReader(body))
 	req = req.WithContext(userOnlyContext(req.Context(), 1, false))
 	rec := httptest.NewRecorder()
 	h.PreviewTopicHandler()(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
-}
-
-func TestHTTP_PreviewTopic_503_EmbedderDown(t *testing.T) {
-	store := newMockStore()
-	svc := radar.NewService(store, &errEmbedder{err: errors.New("connection refused")})
-	h := radar.NewHTTP(svc)
-
-	body, _ := json.Marshal(radar.PreviewTopicRequest{Description: "ten chars long enough"})
-	req := httptest.NewRequest(http.MethodPost, "/radar/topics/preview", bytes.NewReader(body))
-	req = req.WithContext(userOnlyContext(req.Context(), 1, false))
-	rec := httptest.NewRecorder()
-	h.PreviewTopicHandler()(rec, req)
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
 func TestHTTP_ListFeeds_PassesCallerID(t *testing.T) {
@@ -606,7 +577,7 @@ func TestHTTP_ListFeeds_PassesCallerID(t *testing.T) {
 		Subscribed: true, FindingCount: 12,
 	}}
 	store.listFeedsTotal = 1
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/feeds?limit=10", nil)
@@ -625,7 +596,7 @@ func TestHTTP_ListFeeds_PassesCallerID(t *testing.T) {
 
 func TestHTTP_Unsubscribe_204Twice(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	call := func() int {
@@ -645,7 +616,7 @@ func TestHTTP_Unsubscribe_204Twice(t *testing.T) {
 
 func TestHTTP_UpdateGlobalFeed_EmptyPatch400(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodPatch, "/radar/feeds/1", strings.NewReader(`{}`))
@@ -659,7 +630,7 @@ func TestHTTP_UpdateGlobalFeed_EmptyPatch400(t *testing.T) {
 
 func TestHTTP_DeleteGlobalFeed_404(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodDelete, "/radar/feeds/77", nil)
@@ -677,7 +648,7 @@ func TestHTTP_ListFeeds_ExposesIsOwn(t *testing.T) {
 		Subscribed: true, FindingCount: 12, IsOwn: true,
 	}}
 	store.listFeedsTotal = 1
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/radar/feeds?limit=10", nil)
@@ -692,7 +663,7 @@ func TestHTTP_ListFeeds_ExposesIsOwn(t *testing.T) {
 
 func TestHTTP_AddUserFeed_201AndQuota409(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024},
+	svc := radar.NewService(store, &fakeQueue{},
 		radar.WithMaxUserFeeds(1))
 	h := radar.NewHTTP(svc)
 
@@ -716,7 +687,7 @@ func TestHTTP_AddUserFeed_201AndQuota409(t *testing.T) {
 
 func TestHTTP_UpdateUserFeed_PassesCallerID(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodPatch, "/radar/feeds/5",
@@ -733,7 +704,7 @@ func TestHTTP_UpdateUserFeed_PassesCallerID(t *testing.T) {
 func TestHTTP_ListGlobalFeeds_UsesGlobalScope(t *testing.T) {
 	store := newMockStore()
 	store.listFeedsResult = []radar.FeedListItem{}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/radar/feeds?limit=10", nil)
@@ -765,38 +736,31 @@ func feedbackRequest(method, topicID, findingID string, body []byte) *http.Reque
 
 func TestHTTP_TopicFeedback_setAndDelete(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	h := radar.NewHTTP(svc)
-	near, _ := markedFindings(t, store, emb)
-
-	topic, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{Description: "webauthn passkeys"})
-	require.NoError(t, err)
-	id := strconv.FormatInt(topic.ID, 10)
-	finding := strconv.FormatInt(near, 10)
+	store.topics[7] = &radar.Topic{ID: 7}
+	store.visible[3] = true
+	h := radar.NewHTTP(radar.NewService(store, &fakeQueue{}))
 
 	put := func(findingID, body string) int {
 		rec := httptest.NewRecorder()
-		h.SetTopicFeedbackHandler()(rec, feedbackRequest(http.MethodPut, id, findingID, []byte(body)))
+		h.SetTopicFeedbackHandler()(rec, feedbackRequest(http.MethodPut, "7", findingID, []byte(body)))
 		return rec.Code
 	}
 	del := func(findingID string) int {
 		rec := httptest.NewRecorder()
-		h.DeleteTopicFeedbackHandler()(rec, feedbackRequest(http.MethodDelete, id, findingID, nil))
+		h.DeleteTopicFeedbackHandler()(rec, feedbackRequest(http.MethodDelete, "7", findingID, nil))
 		return rec.Code
 	}
 
-	require.Equal(t, http.StatusNoContent, put(finding, `{"verdict":"irrelevant"}`))
-	require.Equal(t, "irrelevant", store.feedback[topic.ID][near])
-	require.Greater(t, store.topicModels[topic.ID].Cutoff, float32(0.18))
+	require.Equal(t, http.StatusNoContent, put("3", `{"verdict":"irrelevant"}`))
+	require.Equal(t, "irrelevant", store.feedback[7][3])
 
-	require.Equal(t, http.StatusBadRequest, put(finding, `{"verdict":"maybe"}`))
-	require.Equal(t, http.StatusBadRequest, put(finding, `{`))
+	require.Equal(t, http.StatusBadRequest, put("3", `{"verdict":"maybe"}`))
+	require.Equal(t, http.StatusBadRequest, put("3", `{`))
 	require.Equal(t, http.StatusBadRequest, put("x", `{"verdict":"relevant"}`))
 	require.Equal(t, http.StatusNotFound, put("99", `{"verdict":"relevant"}`))
 
-	require.Equal(t, http.StatusNoContent, del(finding))
-	require.Equal(t, http.StatusNotFound, del(finding))
+	require.Equal(t, http.StatusNoContent, del("3"))
+	require.Equal(t, http.StatusNotFound, del("3"))
 	require.Equal(t, http.StatusBadRequest, del("0"))
 }
 
@@ -806,7 +770,7 @@ func TestHTTP_ListTopicFeedback(t *testing.T) {
 	store.listFeedbackItems = []radar.TopicFeedbackView{
 		{Verdict: radar.VerdictIrrelevant, Finding: radar.MatchFinding{ID: 3, URL: "https://x.example/a"}},
 	}
-	h := radar.NewHTTP(radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024}))
+	h := radar.NewHTTP(radar.NewService(store, &fakeQueue{}))
 
 	rec := httptest.NewRecorder()
 	h.ListTopicFeedbackHandler()(rec, feedbackRequest(http.MethodGet, "7", "", nil))
@@ -824,25 +788,4 @@ func TestHTTP_ListTopicFeedback(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ListTopicFeedbackHandler()(rec, feedbackRequest(http.MethodGet, "7", "", nil))
 	require.Equal(t, http.StatusNotFound, rec.Code)
-}
-
-func TestHTTP_PreviewTopic_takesFeedback(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	h := radar.NewHTTP(radar.NewService(store, emb))
-	near, _ := markedFindings(t, store, emb)
-
-	body := []byte(`{"description":"webauthn passkeys","feedback":[{"finding_id":` +
-		strconv.FormatInt(near, 10) + `,"verdict":"irrelevant"}]}`)
-	req := httptest.NewRequest(http.MethodPost, "/radar/topics/preview", bytes.NewReader(body))
-	req = req.WithContext(userOnlyContext(req.Context(), 7, false))
-	rec := httptest.NewRecorder()
-
-	h.PreviewTopicHandler()(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-
-	var got radar.TopicPreview
-	require.NoError(t, json.NewDecoder(rec.Body).Decode(&got))
-	require.Greater(t, got.Threshold, float32(0.18))
-	require.Equal(t, []int64{near}, store.previewExclude)
 }

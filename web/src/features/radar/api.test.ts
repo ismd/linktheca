@@ -26,16 +26,16 @@ const rawTopic = (overrides: Record<string, unknown> = {}) => ({
   user_id: 7,
   name: "T",
   description: "Desc",
-  match_threshold: 0.55,
+  except: null,
   is_active: true,
-  has_embedding: true,
+  checking: false,
   created_at: "2026-05-01T10:00:00Z",
   updated_at: "2026-05-02T10:00:00Z",
   stats: {
     new_count: 0,
     total_count: 0,
     source_count: 0,
-    last_match_at: null,
+    last_match_at: null, maybe_count: 0,
   },
   ...overrides,
 });
@@ -44,7 +44,8 @@ const rawMatch = (overrides: Record<string, unknown> = {}) => ({
   id: 100,
   topic_id: 1,
   topic_name: "T",
-  similarity: 0.7,
+  standing: "match",
+  confidence: 0.88,
   state: "new",
   matched_at: "2026-05-18T10:00:00Z",
   finding: {
@@ -91,12 +92,12 @@ describe("radar api", () => {
         return HttpResponse.json(rawTopic({ id: 99, name: "New" }), { status: 201 });
       }),
     );
-    const t = await createTopic({ description: "Desc longer than 10 chars" });
-    expect(captured).toEqual({ description: "Desc longer than 10 chars" });
+    const t = await createTopic({ description: "Go", except: "" });
+    expect(captured).toEqual({ description: "Go" });
     expect(t.id).toBe(99);
   });
 
-  it("createTopic sends an explicit name when given", async () => {
+  it("createTopic sends an explicit name and an exception when given", async () => {
     let captured: unknown = null;
     server.use(
       http.post("/api/radar/topics", async ({ request }) => {
@@ -104,8 +105,8 @@ describe("radar api", () => {
         return HttpResponse.json(rawTopic({ id: 99, name: "New" }), { status: 201 });
       }),
     );
-    await createTopic({ name: "New", description: "Desc longer than 10 chars" });
-    expect(captured).toEqual({ name: "New", description: "Desc longer than 10 chars" });
+    await createTopic({ name: "New", description: "Go", except: "Job offers" });
+    expect(captured).toEqual({ name: "New", description: "Go", except: "Job offers" });
   });
 
   it("updateTopic PATCHes only provided fields", async () => {
@@ -118,6 +119,8 @@ describe("radar api", () => {
     );
     await updateTopic(3, { isActive: false });
     expect(captured).toEqual({ is_active: false });
+    await updateTopic(3, { except: "" });
+    expect(captured).toEqual({ except: "" });
   });
 
   it("deleteTopic DELETEs", async () => {
@@ -140,9 +143,12 @@ describe("radar api", () => {
         return HttpResponse.json({ items: [rawMatch()], total: 1 });
       }),
     );
-    const page = await listMatches({ topicId: 5, state: "new", limit: 20, offset: 40 });
+    const page = await listMatches({
+      topicId: 5, state: "new", standing: "maybe", limit: 20, offset: 40,
+    });
     expect(capturedUrl).toContain("topic_id=5");
     expect(capturedUrl).toContain("state=new");
+    expect(capturedUrl).toContain("standing=maybe");
     expect(capturedUrl).toContain("limit=20");
     expect(capturedUrl).toContain("offset=40");
     expect(page.total).toBe(1);
@@ -159,6 +165,7 @@ describe("radar api", () => {
     await listMatches({ limit: 20, offset: 0 });
     expect(capturedUrl).not.toContain("topic_id=");
     expect(capturedUrl).not.toContain("state=");
+    expect(capturedUrl).not.toContain("standing=");
   });
 
   it("getMatch maps response", async () => {
@@ -168,6 +175,8 @@ describe("radar api", () => {
     const m = await getMatch(42);
     expect(m.id).toBe(42);
     expect(m.matchedAt).toBeInstanceOf(Date);
+    expect(m.standing).toBe("match");
+    expect(m.confidence).toBe(0.88);
   });
 
   it("updateMatch PATCHes state and returns 204", async () => {
@@ -185,23 +194,30 @@ describe("radar api", () => {
   it("getStatus maps response", async () => {
     server.use(
       http.get("/api/radar/status", () =>
-        HttpResponse.json({ last_sweep_at: "2026-05-18T10:00:00Z" })),
+        HttpResponse.json({ last_sweep_at: "2026-05-18T10:00:00Z", preparing: 40 })),
     );
     const s = await getStatus();
     expect(s.lastSweepAt).toBeInstanceOf(Date);
+    expect(s.preparing).toBe(40);
   });
 });
 
 describe("previewTopic", () => {
-  it("POSTs the draft and maps scored findings", async () => {
+  it("POSTs the draft and maps the rows", async () => {
     let captured: unknown = null;
     server.use(
       http.post("/api/radar/topics/preview", async ({ request }) => {
         captured = await request.json();
         return HttpResponse.json({
+          status: "checking",
+          close: 31,
+          line: 0.5,
           items: [
             {
-              similarity: 0.81,
+              standing: "maybe",
+              confidence: 0.41,
+              far: false,
+              rejected: false,
               finding: {
                 id: 200, feed_id: 5, feed_title: "Feed",
                 url: "https://x.example/a", title: "Title", summary: "Summary",
@@ -210,16 +226,20 @@ describe("previewTopic", () => {
               },
             },
           ],
-          threshold: 0.55,
         });
       }),
     );
 
-    const preview = await previewTopic({ description: "Desc longer than 10 chars" });
+    const preview = await previewTopic({ description: "Go", except: "Job offers" });
 
-    expect(captured).toEqual({ description: "Desc longer than 10 chars" });
-    expect(preview.threshold).toBe(0.55);
-    expect(preview.items[0]!.similarity).toBe(0.81);
+    expect(captured).toEqual({ description: "Go", except: "Job offers" });
+    expect(preview.status).toBe("checking");
+    expect(preview.close).toBe(31);
+    expect(preview.items[0]!.standing).toBe("maybe");
+    expect(preview.items[0]!.confidence).toBe(0.41);
+    expect(preview.items[0]!.far).toBe(false);
+    expect(preview.items[0]!.rejected).toBe(false);
+    expect(preview.line).toBe(0.5);
     expect(preview.items[0]!.finding.publishedAt).toBeInstanceOf(Date);
   });
 });

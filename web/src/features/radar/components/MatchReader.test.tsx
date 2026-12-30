@@ -11,7 +11,7 @@ import { MatchReader } from "./MatchReader";
 
 const rawMatch = (state: "new" | "seen") => ({
   id: 42, topic_id: 7, topic_name: "Local-first",
-  similarity: 0.7, state, matched_at: "2026-05-18T10:00:00Z",
+  standing: "match", confidence: 0.88, state, matched_at: "2026-05-18T10:00:00Z",
   finding: {
     id: 100, feed_id: 5, feed_title: "Ink & Switch",
     url: "https://x.example/a", title: "Title", summary: "Summary text",
@@ -177,8 +177,9 @@ describe("MatchReader", () => {
     render(<Wrap><MatchReader matchId={42} /></Wrap>);
 
     expect(await screen.findByText("Is this about Local-first?")).toBeInTheDocument();
+    expect(screen.getByText("Radar says 88%")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /not about it/i }));
-    expect(await screen.findByText(/hidden from local-first/i)).toBeInTheDocument();
+    expect(await screen.findByText(/left out of local-first/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Undo" }));
     expect(await screen.findByText("Is this about Local-first?")).toBeInTheDocument();

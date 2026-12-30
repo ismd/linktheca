@@ -5,6 +5,7 @@ import { PageNavLink } from "@/shared/layout/PageNavLink";
 import { Button } from "@/shared/ui/button";
 import {
   useTopicsQuery,
+  useMatchesFollow,
   useMatchesQuery,
   useRadarStatusQuery,
 } from "@/features/radar/use-radar";
@@ -16,6 +17,7 @@ import { MatchGridSkeleton } from "@/features/radar/components/MatchGridSkeleton
 import { EmptyInbox } from "@/features/radar/components/EmptyInbox";
 import { EmptyTopicList } from "@/features/radar/components/EmptyTopicList";
 import { EmptyTopicMatches } from "@/features/radar/components/EmptyTopicMatches";
+import { PreparingNote } from "@/features/radar/components/PreparingNote";
 import { RadarDisabled } from "@/features/radar/components/RadarDisabled";
 import { ErrorPanel } from "@/shared/ui/ErrorPanel";
 import { PendingRegion } from "@/shared/ui/PendingRegion";
@@ -50,6 +52,7 @@ export default function RadarInboxRoute() {
     topicId: filters.topicId,
     state: filters.state === "new" ? "new" : undefined,
   });
+  useMatchesFollow(topics.data?.map((t) => `${t.id}:${t.stats.totalCount}`).join(" "));
   const openNewTopic = useNewTopicStore((s) => s.open);
 
   if (
@@ -88,6 +91,7 @@ export default function RadarInboxRoute() {
                 setParams(nextSearch(params, next), { replace: true })
               }
             />
+            <PreparingNote />
             <div className="pt-8">
               {matches.isLoading ? (
                 <MatchGridSkeleton />

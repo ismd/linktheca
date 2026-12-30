@@ -23,13 +23,13 @@ function wrapper() {
 
 const rawTopic = (id: number) => ({
   id, user_id: 1, name: `T${id}`, description: "D",
-  match_threshold: 0.55, is_active: true, has_embedding: true,
+  except: null, is_active: true, checking: false,
   created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
-  stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null },
+  stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null, maybe_count: 0 },
 });
 
 const rawMatch = (id: number) => ({
-  id, topic_id: 1, topic_name: "T1", similarity: 0.7, state: "new",
+  id, topic_id: 1, topic_name: "T1", standing: "match", confidence: 0.88, state: "new",
   matched_at: "2026-05-18T10:00:00Z",
   finding: {
     id: 200, feed_id: 5, feed_title: "F",

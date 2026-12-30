@@ -20,7 +20,9 @@ export function TopicCard({ topic }: Props) {
         {newCount > 0 ? (
           <div className="label-sc text-vermillion">{newCount} new</div>
         ) : (
-          <div className="label-sc text-muted-foreground">—</div>
+          <div className="label-sc text-muted-foreground">
+            {topic.checking ? "checking…" : "—"}
+          </div>
         )}
       </div>
       <h3 className="card-title display-tight text-2xl text-ink leading-tight mb-3">

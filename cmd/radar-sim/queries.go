@@ -10,33 +10,32 @@ import (
 	"github.com/pgvector/pgvector-go"
 )
 
-// topicRow is a radar_topics row as printed by -topics.
+// topicRow is a topic as printed by -topics.
 type topicRow struct {
-	ID             int64
-	OwnerEmail     string
-	Name           string
-	MatchThreshold float32
-	// MatchCutoff is the threshold after learning from the user's marks.
-	MatchCutoff  float32
-	IsActive     bool
-	HasEmbedding bool
+	ID         int64
+	OwnerEmail string
+	Name       string
+	// Line is the judge's margin from which the topic shows a finding.
+	Line      float32
+	Matches   int
+	Maybes    int
+	IsActive  bool
+	HasVector bool
+	// Checked is true once the topic has seen the stored articles.
+	Checked bool
 }
 
-// topFindingsByVector scores every finding against a probe, best first: by
-// the match score against matchVec (the probe's topic match vector), with the
-// plain cosine against vec alongside. Unlike the real matcher it ignores feed
-// subscriptions — a debug probe has no owner to scope by.
-func topFindingsByVector(ctx context.Context, pool *pgxpool.Pool, vec, matchVec pgvector.Vector, limit int) ([]scoredFinding, error) {
+// topFindingsByVector ranks every finding for a topic with this vector and
+// offset. It has no owner, so feed subscriptions play no part.
+func topFindingsByVector(ctx context.Context, pool *pgxpool.Pool, vec []float32, offset float32, limit int) ([]scoredFinding, error) {
 	rows, err := pool.Query(ctx, `
-		SELECT f.id, f.title, f.url,
-		       -(f.match_embedding <#> $2) AS score,
-		       1 - (f.embedding <=> $1) AS cos,
-		       f.content_id IS NOT NULL
+		SELECT f.id, f.title, f.discovered_at, f.content_id IS NOT NULL OR f.page_start IS NOT NULL,
+		       -(f.embedding <#> $1) - $2 AS score,
+		       NULL::real, NULL::real, '', ''
 		FROM radar_findings f
-		WHERE f.match_embedding IS NOT NULL
-		ORDER BY f.match_embedding <#> $2
-		LIMIT $3
-	`, vec, matchVec, limit)
+		WHERE f.embedding IS NOT NULL
+		ORDER BY score DESC, f.id DESC
+		LIMIT $3`, pgvector.NewVector(vec), offset, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query findings: %w", err)
 	}
@@ -44,33 +43,26 @@ func topFindingsByVector(ctx context.Context, pool *pgxpool.Pool, vec, matchVec 
 	return collectScored(rows)
 }
 
-// topFindingsByTopic scores findings against the topic's stored model — the
-// same score MatchFindingToTopics uses, without its cutoff filter and with the
-// findings the user marked irrelevant still in.
-// With subscribedOnly it also applies the subscription join of the real
-// matcher, which is what tells "sim too low" apart from "feed not subscribed".
+// topFindingsByTopic ranks findings for a topic with the vector it has learned.
+// With subscribedOnly it leaves out the feeds its owner does not follow, which
+// tells "too far" apart from "not subscribed".
 func topFindingsByTopic(ctx context.Context, pool *pgxpool.Pool, topicID int64, limit int, subscribedOnly bool) ([]scoredFinding, error) {
-	subscriptionFilter := ""
-	if subscribedOnly {
-		subscriptionFilter = `
-		  AND EXISTS (
-		    SELECT 1 FROM radar_feed_subscriptions rfs
-		    WHERE rfs.user_id = rt.user_id AND rfs.feed_id = f.feed_id
-		  )`
-	}
-
 	rows, err := pool.Query(ctx, `
-		SELECT f.id, f.title, f.url,
-		       -(rt.match_embedding <#> f.match_embedding) - rt.match_offset AS score,
-		       1 - (rt.embedding <=> f.embedding) AS cos,
-		       f.content_id IS NOT NULL
-		FROM radar_topics rt
-		JOIN radar_findings f ON f.match_embedding IS NOT NULL
-		WHERE rt.id = $1
-		  AND rt.match_embedding IS NOT NULL`+subscriptionFilter+`
-		ORDER BY rt.match_embedding <#> f.match_embedding
-		LIMIT $2
-	`, topicID, limit)
+		SELECT f.id, f.title, f.discovered_at, f.content_id IS NOT NULL OR f.page_start IS NOT NULL,
+		       -(t.match_embedding <#> f.embedding) - t.match_offset AS score,
+		       a.margin, x.margin, COALESCE(m.standing, ''), COALESCE(fb.verdict, '')
+		FROM radar_topics t
+		JOIN radar_findings f ON f.embedding IS NOT NULL
+		LEFT JOIN radar_answers a ON a.question_id = t.question_id AND a.finding_id = f.id
+		LEFT JOIN radar_answers x ON x.question_id = t.except_question_id AND x.finding_id = f.id
+		LEFT JOIN radar_topic_matches m ON m.topic_id = t.id AND m.finding_id = f.id
+		LEFT JOIN radar_topic_feedback fb ON fb.topic_id = t.id AND fb.finding_id = f.id
+		WHERE t.id = $1 AND t.match_embedding IS NOT NULL
+		  AND (NOT $3 OR EXISTS (
+			SELECT 1 FROM radar_feed_subscriptions rfs
+			WHERE rfs.user_id = t.user_id AND rfs.feed_id = f.feed_id))
+		ORDER BY score DESC, f.id DESC
+		LIMIT $2`, topicID, limit, subscribedOnly)
 	if err != nil {
 		return nil, fmt.Errorf("query findings for topic %d: %w", topicID, err)
 	}
@@ -79,82 +71,63 @@ func topFindingsByTopic(ctx context.Context, pool *pgxpool.Pool, topicID int64, 
 }
 
 func collectScored(rows pgx.Rows) ([]scoredFinding, error) {
-	defer rows.Close()
-
-	var out []scoredFinding
-	for rows.Next() {
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (scoredFinding, error) {
 		var f scoredFinding
-		if err := rows.Scan(&f.ID, &f.Title, &f.URL, &f.Score, &f.Cos, &f.HasPage); err != nil {
-			return nil, fmt.Errorf("scan finding: %w", err)
-		}
-		out = append(out, f)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate findings: %w", err)
+		err := row.Scan(&f.ID, &f.Title, &f.Found, &f.HasPage, &f.Score,
+			&f.Margin, &f.ExceptMargin, &f.Standing, &f.Verdict)
+		return f, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read findings: %w", err)
 	}
 
 	return out, nil
 }
 
-// loadTopic reads the metadata radar-sim needs to label a -topic run and
-// fails loudly when the topic cannot be probed at all.
-func loadTopic(ctx context.Context, pool *pgxpool.Pool, topicID int64) (*topicRow, error) {
-	var (
-		t                 topicRow
-		hasEmbedding      bool
-		hasMatchEmbedding bool
-	)
-	err := pool.QueryRow(ctx, `
-		SELECT t.id, u.email, t.name, t.match_threshold, t.match_cutoff, t.is_active,
-		       t.embedding IS NOT NULL, t.match_embedding IS NOT NULL
-		FROM radar_topics t
-		JOIN users u ON u.id = t.user_id
-		WHERE t.id = $1
-	`, topicID).Scan(&t.ID, &t.OwnerEmail, &t.Name, &t.MatchThreshold, &t.MatchCutoff, &t.IsActive, &hasEmbedding, &hasMatchEmbedding)
+const topicSQL = `
+	SELECT t.id, u.email, t.name, t.strictness,
+	       (SELECT count(*) FROM radar_topic_matches m WHERE m.topic_id = t.id AND m.standing = 'match'),
+	       (SELECT count(*) FROM radar_topic_matches m WHERE m.topic_id = t.id AND m.standing = 'maybe'),
+	       t.is_active, t.match_embedding IS NOT NULL, t.checked_at IS NOT NULL
+	FROM radar_topics t
+	JOIN users u ON u.id = t.user_id`
 
+func scanTopic(row pgx.CollectableRow) (topicRow, error) {
+	var t topicRow
+	err := row.Scan(&t.ID, &t.OwnerEmail, &t.Name, &t.Line, &t.Matches, &t.Maybes, &t.IsActive, &t.HasVector, &t.Checked)
+	return t, err
+}
+
+// loadTopic reads a topic and fails when it cannot be compared with findings.
+func loadTopic(ctx context.Context, pool *pgxpool.Pool, topicID int64) (*topicRow, error) {
+	rows, err := pool.Query(ctx, topicSQL+` WHERE t.id = $1`, topicID)
+	if err != nil {
+		return nil, fmt.Errorf("load topic %d: %w", topicID, err)
+	}
+
+	t, err := pgx.CollectExactlyOneRow(rows, scanTopic)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("topic %d not found", topicID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load topic %d: %w", topicID, err)
 	}
-
-	if !hasEmbedding {
-		return nil, fmt.Errorf("topic %d has no embedding yet — run reembed-topics", topicID)
+	if !t.HasVector {
+		return nil, fmt.Errorf("topic %d has no vector yet — is a worker running?", topicID)
 	}
-	if !hasMatchEmbedding {
-		return nil, fmt.Errorf("topic %d has no match vector yet — a running server fills it in, or run reembed-topics", topicID)
-	}
-	t.HasEmbedding = true
 
 	return &t, nil
 }
 
 func listTopics(ctx context.Context, pool *pgxpool.Pool) ([]topicRow, error) {
-	rows, err := pool.Query(ctx, `
-		SELECT t.id, u.email, t.name, t.match_threshold, t.match_cutoff, t.is_active,
-		       t.embedding IS NOT NULL
-		FROM radar_topics t
-		JOIN users u ON u.id = t.user_id
-		ORDER BY t.id
-	`)
+	rows, err := pool.Query(ctx, topicSQL+` ORDER BY t.id`)
 	if err != nil {
 		return nil, fmt.Errorf("list topics: %w", err)
 	}
-	defer rows.Close()
 
-	var out []topicRow
-	for rows.Next() {
-		var t topicRow
-		if err := rows.Scan(&t.ID, &t.OwnerEmail, &t.Name, &t.MatchThreshold, &t.MatchCutoff, &t.IsActive, &t.HasEmbedding); err != nil {
-			return nil, fmt.Errorf("scan topic: %w", err)
-		}
-		out = append(out, t)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate topics: %w", err)
+	out, err := pgx.CollectRows(rows, scanTopic)
+	if err != nil {
+		return nil, fmt.Errorf("read topics: %w", err)
 	}
 
 	return out, nil

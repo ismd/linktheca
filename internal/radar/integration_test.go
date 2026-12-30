@@ -13,11 +13,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	coreauth "github.com/ismd/linktheca/internal/core/auth"
-	"github.com/ismd/linktheca/internal/core/embeddings"
 	"github.com/ismd/linktheca/internal/radar"
 	"github.com/ismd/linktheca/internal/testing/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,8 +42,7 @@ func TestIntegrationRadarFlow(t *testing.T) {
 
 	pool := testdb.New(t)
 	store := radar.NewStore(pool)
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	userID := seedRadarUser(t, pool, true)
@@ -86,7 +83,7 @@ func TestIntegrationRadarFlow(t *testing.T) {
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	var topic radar.Topic
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&topic))
-	require.True(t, topic.HasEmbedding)
+	require.True(t, topic.Checking)
 
 	// 3. Subscribe.
 	subBody, _ := json.Marshal(radar.SubscribeRequest{FeedID: feed.ID})
@@ -101,8 +98,7 @@ func TestIntegrationRadarFlow(t *testing.T) {
 	require.NoError(t, pool.QueryRow(context.Background(),
 		`SELECT count(*) FROM radar_feeds WHERE id=$1`, feed.ID).Scan(&nFeed))
 	require.NoError(t, pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM radar_topics WHERE id=$1 AND embedding IS NOT NULL`,
-		topic.ID).Scan(&nTopic))
+		`SELECT count(*) FROM radar_topics WHERE id=$1`, topic.ID).Scan(&nTopic))
 	require.NoError(t, pool.QueryRow(context.Background(),
 		`SELECT count(*) FROM radar_feed_subscriptions WHERE user_id=$1 AND feed_id=$2`,
 		userID, feed.ID).Scan(&nSub))
@@ -118,7 +114,7 @@ func TestIntegrationUserMayAddPersonalFeed(t *testing.T) {
 
 	pool := testdb.New(t)
 	store := radar.NewStore(pool)
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	userID := seedRadarUser(t, pool, false) // not admin
@@ -151,7 +147,7 @@ func TestIntegrationGlobalFeedsRequireAdmin(t *testing.T) {
 
 	pool := testdb.New(t)
 	store := radar.NewStore(pool)
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	userID := seedRadarUser(t, pool, false) // not admin
@@ -180,8 +176,7 @@ func TestIntegrationRadarReadAPI(t *testing.T) {
 
 	pool := testdb.New(t)
 	store := radar.NewStore(pool)
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 	h := radar.NewHTTP(svc)
 
 	userID := seedRadarUser(t, pool, true)
@@ -248,9 +243,9 @@ func TestIntegrationRadarReadAPI(t *testing.T) {
 		feed.ID, "https://news.example/a", "title-a").Scan(&findingID))
 	var matchID int64
 	require.NoError(t, pool.QueryRow(context.Background(),
-		`INSERT INTO radar_topic_matches (topic_id, finding_id, similarity, state)
-		 VALUES ($1, $2, $3, 'new') RETURNING id`,
-		topic.ID, findingID, 0.7).Scan(&matchID))
+		`INSERT INTO radar_topic_matches (topic_id, finding_id, state)
+		 VALUES ($1, $2, 'new') RETURNING id`,
+		topic.ID, findingID).Scan(&matchID))
 
 	// Also stamp last_fetched_at so /status returns it.
 	_, err = pool.Exec(context.Background(),
@@ -325,50 +320,81 @@ func TestIntegrationRadarReadAPI(t *testing.T) {
 	require.Empty(t, matchesResp.Items)
 }
 
+// workshop is a whole Radar without River: what the site queues is done by
+// calling work.
+type workshop struct {
+	*matcherFixture
+	svc    *radar.Service
+	topics []int64
+	drafts []radar.Draft
+}
+
+func newWorkshop(t *testing.T) *workshop {
+	t.Helper()
+	w := &workshop{matcherFixture: newMatcherFixture(t)}
+	w.svc = radar.NewService(w.store, w, radar.WithJudge(w.models), radar.WithFresh(testFresh))
+	return w
+}
+
+func (w *workshop) CheckTopic(_ context.Context, id int64) error {
+	w.topics = append(w.topics, id)
+	return nil
+}
+
+func (w *workshop) CheckDraft(_ context.Context, d radar.Draft) error {
+	w.drafts = append(w.drafts, d)
+	return nil
+}
+
+func (w *workshop) work(t *testing.T) {
+	t.Helper()
+	for _, d := range w.drafts {
+		_, err := w.matcher.CheckDraft(t.Context(), d)
+		require.NoError(t, err)
+	}
+	for _, id := range w.topics {
+		w.check(t, id)
+	}
+	w.topics, w.drafts = nil, nil
+}
+
+// find has the crawler find an article in a feed.
+func (w *workshop) find(t *testing.T, feedID int64, title string) int64 {
+	t.Helper()
+	f, _, err := w.store.UpsertFinding(t.Context(), radar.FindingUpsert{
+		FeedID: feedID, ExternalID: &title, URL: "https://feed.example/" + title, Title: &title,
+	})
+	require.NoError(t, err)
+	near, err := w.matcher.EmbedFinding(t.Context(), f.ID, false)
+	require.NoError(t, err)
+	w.topics = append(w.topics, near...)
+	return f.ID
+}
+
 func TestIntegrationUnsubscribeStopsNewMatchesOnly(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
 
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-	ctx := context.Background()
-
-	userID := seedRadarUser(t, pool, false)
-	topic, err := store.CreateTopic(ctx, radar.CreateTopicParams{
-		UserID: userID, Name: "Rust", Description: "rust language news and releases",
-		MatchThreshold: 0.5,
-	})
+	w := newWorkshop(t)
+	ctx := t.Context()
+	topic, err := w.svc.CreateTopic(ctx, w.user, radar.CreateTopicRequest{Description: "RUST"})
 	require.NoError(t, err)
+	w.work(t)
 
-	vec := make([]float32, 1024)
-	vec[0] = 1
-	require.NoError(t, store.UpdateTopicEmbedding(ctx, topic.ID, pgvector.NewVector(vec), radar.TopicModel{MatchVec: vec, Cutoff: topic.MatchThreshold}))
+	w.find(t, w.feed, "RUST before")
+	w.work(t)
+	require.NoError(t, w.svc.Unsubscribe(ctx, w.user, w.feed))
+	w.find(t, w.feed, "RUST after")
+	w.topics = append(w.topics, topic.ID)
+	w.work(t)
+	require.Equal(t, map[string]string{"RUST before": "match"}, standings(t, w.pool, topic.ID))
 
-	feed, err := store.AddFeed(ctx, radar.AddFeedParams{
-		URL: "https://feed.example/unsub.xml", Kind: "rss", FetchIntervalSeconds: 3600,
-	})
+	// Coming back brings what was missed.
+	_, err = w.svc.Subscribe(ctx, w.user, radar.SubscribeRequest{FeedID: w.feed})
 	require.NoError(t, err)
-	_, err = store.Subscribe(ctx, userID, feed.ID)
-	require.NoError(t, err)
-
-	// A finding discovered while subscribed produces a match.
-	before := matchFinding(t, ctx, store, vec, feed.ID, "before")
-	require.Equal(t, 1, countMatches(t, pool, topic.ID))
-
-	require.NoError(t, svc.Unsubscribe(ctx, userID, feed.ID))
-
-	// A finding discovered after unsubscribing produces none…
-	_ = matchFinding(t, ctx, store, vec, feed.ID, "after")
-	require.Equal(t, 1, countMatches(t, pool, topic.ID))
-
-	// …and the earlier match is untouched.
-	var stillThere bool
-	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT EXISTS (SELECT 1 FROM radar_topic_matches WHERE finding_id = $1)`,
-		before).Scan(&stillThere))
-	require.True(t, stillThere)
+	w.work(t)
+	require.Equal(t, map[string]string{"RUST before": "match", "RUST after": "match"}, standings(t, w.pool, topic.ID))
 }
 
 func TestIntegrationDeleteFeedCascades(t *testing.T) {
@@ -376,164 +402,123 @@ func TestIntegrationDeleteFeedCascades(t *testing.T) {
 		t.Skip("skipping integration test")
 	}
 
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-	ctx := context.Background()
-
-	userID := seedRadarUser(t, pool, true)
-	topic, err := store.CreateTopic(ctx, radar.CreateTopicParams{
-		UserID: userID, Name: "Rust", Description: "rust language news and releases",
-		MatchThreshold: 0.5,
-	})
+	w := newWorkshop(t)
+	ctx := t.Context()
+	topic, err := w.svc.CreateTopic(ctx, w.user, radar.CreateTopicRequest{Description: "RUST"})
 	require.NoError(t, err)
+	w.work(t)
+	finding := w.find(t, w.feed, "RUST 2.0")
+	w.work(t)
+	require.Len(t, standings(t, w.pool, topic.ID), 1)
 
-	vec := make([]float32, 1024)
-	vec[0] = 1
-	require.NoError(t, store.UpdateTopicEmbedding(ctx, topic.ID, pgvector.NewVector(vec), radar.TopicModel{MatchVec: vec, Cutoff: topic.MatchThreshold}))
-
-	feed, err := store.AddFeed(ctx, radar.AddFeedParams{
-		URL: "https://feed.example/cascade.xml", Kind: "rss", FetchIntervalSeconds: 3600,
-	})
-	require.NoError(t, err)
-	_, err = store.Subscribe(ctx, userID, feed.ID)
-	require.NoError(t, err)
-
-	findingID := matchFinding(t, ctx, store, vec, feed.ID, "cascade-1")
-	require.Equal(t, 1, countMatches(t, pool, topic.ID))
-
-	require.NoError(t, svc.DeleteGlobalFeed(ctx, feed.ID))
-
-	require.Equal(t, 0, countMatches(t, pool, topic.ID))
-
-	var findings int
-	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT count(*) FROM radar_findings WHERE id = $1`, findingID).Scan(&findings))
-	require.Equal(t, 0, findings)
-
-	require.ErrorIs(t, svc.DeleteGlobalFeed(ctx, feed.ID), radar.ErrNotFound)
+	require.NoError(t, w.svc.DeleteGlobalFeed(ctx, w.feed))
+	require.Empty(t, standings(t, w.pool, topic.ID))
+	for _, table := range []string{"radar_findings WHERE id", "radar_answers WHERE finding_id"} {
+		var n int
+		require.NoError(t, w.pool.QueryRow(ctx, `SELECT count(*) FROM `+table+` = $1`, finding).Scan(&n))
+		require.Zero(t, n, table)
+	}
+	require.ErrorIs(t, w.svc.DeleteGlobalFeed(ctx, w.feed), radar.ErrNotFound)
 }
 
-// matchFinding upserts a finding with the given embedding, runs the matcher and
-// returns the finding id.
-func matchFinding(t *testing.T, ctx context.Context, store *radar.Store,
-	vec []float32, feedID int64, ext string) int64 {
-	t.Helper()
-	title := "Rust 2.0 released"
-	f, _, err := store.UpsertFinding(ctx, radar.FindingUpsert{
-		FeedID: feedID, ExternalID: &ext,
-		URL: "https://feed.example/" + ext, Title: &title,
-	})
-	require.NoError(t, err)
-
-	require.NoError(t, store.UpdateFindingEmbedding(ctx, f.ID, pgvector.NewVector(vec), pgvector.NewVector(vec)))
-	_, err = store.MatchFindingToTopics(ctx, f.ID)
-	require.NoError(t, err)
-	return f.ID
-}
-
-func countMatches(t *testing.T, pool *pgxpool.Pool, topicID int64) int {
-	t.Helper()
-	var n int
-	require.NoError(t, pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM radar_topic_matches WHERE topic_id = $1`, topicID).Scan(&n))
-	return n
-}
-
+// Topics with the same words share what the judge says, but not the articles.
 func TestIntegrationPersonalFeedMatchesOnlyItsOwner(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
 
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	ctx := context.Background()
+	w := newWorkshop(t)
+	ctx := t.Context()
+	other := seedRadarUser(t, w.pool, false)
 
-	owner := seedRadarUser(t, pool, false)
-	other := seedRadarUser(t, pool, false)
-
-	const topicDesc = "rust language news and releases"
-
-	ownerTopic, err := svc.CreateTopic(ctx, owner, radar.CreateTopicRequest{
-		Name: "Rust", Description: topicDesc,
-	})
+	mine, err := w.svc.CreateTopic(ctx, w.user, radar.CreateTopicRequest{Description: "RUST"})
 	require.NoError(t, err)
-	otherTopic, err := svc.CreateTopic(ctx, other, radar.CreateTopicRequest{
-		Name: "Rust", Description: topicDesc,
-	})
+	theirs, err := w.svc.CreateTopic(ctx, other, radar.CreateTopicRequest{Description: "RUST"})
 	require.NoError(t, err)
-
-	res, err := svc.AddUserFeed(ctx, owner, radar.AddFeedRequest{
-		URL: "https://personal.example/only.xml",
-	})
+	res, err := w.svc.AddUserFeed(ctx, w.user, radar.AddFeedRequest{URL: "https://personal.example/only.xml"})
 	require.NoError(t, err)
 	require.True(t, res.Created)
+	w.work(t)
 
-	// The finding carries the topics' own vector, so similarity is 1 for both:
-	// only the subscription decides who gets a match.
-	vec, err := emb.Embed(ctx, radar.TopicEmbedText(topicDesc))
-	require.NoError(t, err)
-	matchFinding(t, ctx, store, vec, res.Feed.ID, "personal-1")
-
-	require.Equal(t, 1, countMatches(t, pool, ownerTopic.ID))
-	require.Equal(t, 0, countMatches(t, pool, otherTopic.ID),
-		"a personal feed must not reach another account's topics")
+	w.find(t, res.Feed.ID, "RUST at my company")
+	w.topics = []int64{mine.ID, theirs.ID}
+	w.work(t)
+	require.Equal(t, map[string]string{"RUST at my company": "match"}, standings(t, w.pool, mine.ID))
+	require.Empty(t, standings(t, w.pool, theirs.ID), "a personal feed must not reach another account's topics")
 }
 
-// A topic learns from ✗ in the preview: the rejected finding stays out, and a
-// finding that scores the same is not matched until the mark is taken back.
-func TestIntegrationTopicLearnsFromMarks(t *testing.T) {
+// From the first letter in the dialog to a topic that learned from its marks.
+func TestIntegrationTopicFromDraftToMarks(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
 
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	ctx := context.Background()
+	w := newWorkshop(t)
+	ctx := t.Context()
+	w.models.Answer("doubtful", 0.3)
+	w.models.Answer("also so", 0.5)
+	w.find(t, w.feed, "RUST 2.0")
+	doubtful := w.find(t, w.feed, "RUST doubtful")
+	w.find(t, w.feed, "RUST also so")
+	w.find(t, w.feed, "Gardening")
 
-	const desc = "rust language news and releases"
-	userID := seedRadarUser(t, pool, false)
-	feed, err := store.AddFeed(ctx, radar.AddFeedParams{
-		URL: "https://feed.example/marks.xml", Kind: "rss", FetchIntervalSeconds: 3600,
-	})
+	req := radar.PreviewTopicRequest{Description: "RUST"}
+	preview := func() *radar.TopicPreview {
+		t.Helper()
+		p, err := w.svc.PreviewTopic(ctx, w.user, req)
+		require.NoError(t, err)
+		return p
+	}
+	titles := func(p *radar.TopicPreview) map[string]string {
+		out := map[string]string{}
+		for _, r := range p.Items {
+			out[*r.Finding.Title] = r.Standing
+		}
+		return out
+	}
+
+	require.Equal(t, radar.PreviewReading, preview().Status)
+	w.work(t)
+	p := preview()
+	require.Equal(t, radar.PreviewChecking, p.Status)
+	require.Equal(t, 3, p.Close)
+	require.Equal(t, map[string]string{"RUST 2.0": "pending", "RUST doubtful": "pending", "RUST also so": "pending",
+		"Gardening": "no"}, titles(p))
+	for _, r := range p.Items {
+		require.Equal(t, *r.Finding.Title == "Gardening", r.Far, *r.Finding.Title)
+	}
+	require.Empty(t, w.drafts, "the author may still be typing")
+
+	_, err := w.pool.Exec(ctx, `UPDATE radar_questions SET created_at = created_at - interval '2 seconds'`)
 	require.NoError(t, err)
-	_, err = store.Subscribe(ctx, userID, feed.ID)
+	preview()
+	w.work(t)
+	p = preview()
+	require.Equal(t, radar.PreviewDone, p.Status)
+	require.Equal(t, map[string]string{"RUST 2.0": "match", "RUST doubtful": "match", "RUST also so": "match",
+		"Gardening": "no"}, titles(p))
+
+	req.Feedback = []radar.TopicFeedback{{FindingID: doubtful, Verdict: radar.VerdictIrrelevant}}
+	want := map[string]string{"RUST 2.0": "match", "RUST doubtful": "no", "RUST also so": "maybe", "Gardening": "no"}
+	require.Equal(t, want, titles(preview()))
+
+	// The topic is saved as previewed, before any worker has seen it.
+	topic, err := w.svc.CreateTopic(ctx, w.user, radar.CreateTopicRequest{Description: "RUST", Feedback: req.Feedback})
 	require.NoError(t, err)
+	require.Equal(t, map[string]string{"RUST 2.0": "match", "RUST also so": "maybe"}, standings(t, w.pool, topic.ID))
 
-	// The fake embedder puts this finding right on the topic.
-	onTopic, _ := emb.Embed(ctx, desc)
-	noise := matchFinding(t, ctx, store, onTopic, feed.ID, "noise")
-	marks := []radar.TopicFeedback{{FindingID: noise, Verdict: radar.VerdictIrrelevant}}
-
-	plain, err := svc.PreviewTopic(ctx, userID, radar.PreviewTopicRequest{Description: desc})
+	read := len(w.models.Read())
+	w.work(t)
+	require.Len(t, w.models.Read(), read, "everything has been read for the draft")
+	got, err := w.svc.GetTopic(ctx, w.user, topic.ID)
 	require.NoError(t, err)
-	require.Equal(t, noise, plain.Items[0].Finding.ID)
-	require.Equal(t, float32(0.18), plain.Threshold)
+	require.False(t, got.Checking)
+	require.Equal(t, 1, got.Stats.TotalCount)
+	require.Equal(t, 1, got.Stats.MaybeCount)
 
-	marked, err := svc.PreviewTopic(ctx, userID, radar.PreviewTopicRequest{Description: desc, Feedback: marks})
+	// Taking the mark back takes effect with the request.
+	require.NoError(t, w.svc.DeleteTopicFeedback(ctx, w.user, topic.ID, doubtful))
+	list, err := w.svc.ListMatches(ctx, radar.ListMatchesParams{UserID: w.user})
 	require.NoError(t, err)
-	require.Empty(t, marked.Items, "the rejected finding leaves the preview")
-	require.Greater(t, marked.Threshold, plain.Items[0].Similarity)
-
-	topic, err := svc.CreateTopic(ctx, userID, radar.CreateTopicRequest{Description: desc, Feedback: marks})
-	require.NoError(t, err)
-	require.Equal(t, marked.Threshold, topic.MatchCutoff, "the topic is saved as previewed")
-
-	_ = matchFinding(t, ctx, store, onTopic, feed.ID, "same story again")
-	require.Equal(t, 0, countMatches(t, pool, topic.ID))
-
-	require.NoError(t, svc.DeleteTopicFeedback(ctx, userID, topic.ID, noise))
-	again := matchFinding(t, ctx, store, onTopic, feed.ID, "and once more")
-	require.Equal(t, 1, countMatches(t, pool, topic.ID))
-
-	items, _, err := store.ListMatches(ctx, userID, radar.ListMatchesParams{Limit: 10})
-	require.NoError(t, err)
-	require.Len(t, items, 1)
-	require.Equal(t, again, items[0].Finding.ID)
-	require.InDelta(t, plain.Items[0].Similarity, items[0].Similarity, 1e-4,
-		"without marks the topic scores like its preview")
+	require.Equal(t, 3, list.Total)
 }

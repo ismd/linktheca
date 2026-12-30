@@ -4,14 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/ismd/linktheca/internal/core/embeddings"
 	"github.com/ismd/linktheca/internal/radar"
-	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,8 +16,6 @@ import (
 
 type mockStore struct {
 	topics         map[int64]*radar.Topic
-	topicEmb       map[int64]pgvector.Vector
-	topicMatchEmb  map[int64]pgvector.Vector
 	feeds          map[int64]*radar.Feed
 	feedsByURL     map[string]*radar.Feed
 	subs           map[string]*radar.Subscription
@@ -29,7 +24,6 @@ type mockStore struct {
 	createTopicErr error
 	addFeedErr     error
 	subscribeErr   error
-	updateEmbErr   error
 
 	// Read-API recording / overrides:
 	listTopicsResult  []radar.TopicWithStats
@@ -64,49 +58,52 @@ type mockStore struct {
 	getFindingErr     error
 	getFindingUserID  int64
 	getFindingID      int64
-	previewResult     []radar.PreviewMatch
-	previewErr        error
-	previewCalled     bool
-	previewUserID     int64
-	previewModel      radar.TopicModel
-	previewExclude    []int64
-	previewLimit      int
 
-	// Learning from marks: topic -> finding -> verdict, and the match vectors
-	// of findings the user can see.
-	topicModels       map[int64]radar.TopicModel
+	// Matching.
+	createTopicParams radar.CreateTopicParams
+	settled           []int64
+	settleReach       radar.Reach
+	settleErr         error
+	rechecked         []int64
+	recheckErr        error
+	unread            int
+	preparing         int
+	questions         map[string]*radar.Question
+	draft             radar.Draft
+	draftRows         []radar.DraftRow
+	draftClose        int
+	draftCalls        int
+	margins           map[int64]float32
+	matchJudge        int16
+
+	// Marks: topic -> finding -> verdict. Only the findings in visible can be
+	// marked.
 	feedback          map[int64]map[int64]string
-	findingVecs       map[int64][]float32
-	replaceFeedback   []radar.TopicFeedback
-	replaceCalled     bool
-	examplesUserID    int64
+	visible           map[int64]bool
 	listFeedbackItems []radar.TopicFeedbackView
-	streamMean        []float32
-	streamMeanCalls   int
-	unsubscribeErr    error
-	updateFeedCalled  bool
-	updateFeedParams  radar.UpdateFeedParams
-	updateFeedOwner   *int64
-	updateFeedErr     error
-	deleteFeedCalled  bool
-	deleteFeedOwner   *int64
-	deleteFeedErr     error
-	seedErr           error
-	feedOwners        map[int64]*int64
+
+	unsubscribeErr   error
+	updateFeedCalled bool
+	updateFeedParams radar.UpdateFeedParams
+	updateFeedOwner  *int64
+	updateFeedErr    error
+	deleteFeedCalled bool
+	deleteFeedOwner  *int64
+	deleteFeedErr    error
+	seedErr          error
+	feedOwners       map[int64]*int64
 }
 
 func newMockStore() *mockStore {
 	return &mockStore{
-		topics:        make(map[int64]*radar.Topic),
-		topicEmb:      make(map[int64]pgvector.Vector),
-		topicMatchEmb: make(map[int64]pgvector.Vector),
-		topicModels:   make(map[int64]radar.TopicModel),
-		feedback:      make(map[int64]map[int64]string),
-		findingVecs:   make(map[int64][]float32),
-		feeds:         make(map[int64]*radar.Feed),
-		feedsByURL:    make(map[string]*radar.Feed),
-		feedOwners:    make(map[int64]*int64),
-		subs:          make(map[string]*radar.Subscription),
+		topics:     make(map[int64]*radar.Topic),
+		questions:  make(map[string]*radar.Question),
+		feedback:   make(map[int64]map[int64]string),
+		visible:    make(map[int64]bool),
+		feeds:      make(map[int64]*radar.Feed),
+		feedsByURL: make(map[string]*radar.Feed),
+		feedOwners: make(map[int64]*int64),
+		subs:       make(map[string]*radar.Subscription),
 	}
 }
 
@@ -114,87 +111,90 @@ func (m *mockStore) CreateTopic(_ context.Context, p radar.CreateTopicParams) (*
 	if m.createTopicErr != nil {
 		return nil, m.createTopicErr
 	}
+	m.createTopicParams = p
 	m.nextTopicID++
 	t := &radar.Topic{
 		ID: m.nextTopicID, UserID: p.UserID, Name: p.Name,
-		Description: p.Description, MatchThreshold: p.MatchThreshold, MatchCutoff: p.MatchThreshold,
-		IsActive: true, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		Description: p.Description, Except: p.Except,
+		IsActive: true, Checking: true, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	m.topics[t.ID] = t
 	return t, nil
 }
 
-func (m *mockStore) UpdateTopicEmbedding(_ context.Context, topicID int64, vec pgvector.Vector, model radar.TopicModel) error {
-	if m.updateEmbErr != nil {
-		return m.updateEmbErr
-	}
-	t, ok := m.topics[topicID]
-	if !ok {
-		return radar.ErrNotFound
-	}
-	m.topicEmb[topicID] = vec
-	m.topicMatchEmb[topicID] = pgvector.NewVector(model.MatchVec)
-	m.topicModels[topicID] = model
-	t.HasEmbedding = true
-	t.MatchCutoff = model.Cutoff
-	return nil
+func (m *mockStore) SettleTopic(_ context.Context, topicID int64, reach radar.Reach, _ func(radar.Evidence) radar.TopicModel) (bool, error) {
+	m.settled = append(m.settled, topicID)
+	m.settleReach = reach
+	return true, m.settleErr
 }
 
-func (m *mockStore) GetTopicLearnInput(_ context.Context, topicID int64) (*radar.TopicLearnInput, error) {
-	t, ok := m.topics[topicID]
-	if !ok {
-		return nil, radar.ErrNotFound
-	}
-	in := &radar.TopicLearnInput{ID: t.ID, Description: t.Description, MatchThreshold: t.MatchThreshold}
-	if vec, ok := m.topicEmb[topicID]; ok {
-		in.Embedding = &vec
-	}
-	return in, nil
+func (m *mockStore) RecheckTopics(_ context.Context, _ int64) ([]int64, error) {
+	return m.rechecked, m.recheckErr
 }
 
-func (m *mockStore) ListTopicExamples(_ context.Context, topicID int64) ([]radar.Example, error) {
-	var out []radar.Example
-	for id, verdict := range m.feedback[topicID] {
-		if vec, ok := m.findingVecs[id]; ok {
-			out = append(out, radar.Example{FindingID: id, Vec: vec, Relevant: verdict == radar.VerdictRelevant})
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].FindingID < out[j].FindingID })
-	return out, nil
+func (m *mockStore) CountUnread(_ context.Context, _ int64, _ radar.Reach) (int, error) {
+	return m.unread, nil
 }
 
-func (m *mockStore) FindingExamples(_ context.Context, userID int64, fb []radar.TopicFeedback) ([]radar.Example, error) {
-	m.examplesUserID = userID
-	var out []radar.Example
-	for _, f := range fb {
-		if vec, ok := m.findingVecs[f.FindingID]; ok {
-			out = append(out, radar.Example{FindingID: f.FindingID, Vec: vec, Relevant: f.Verdict == radar.VerdictRelevant})
+func (m *mockStore) CountFindingsWithoutEmbedding(_ context.Context, _ int64, _ time.Time) (int, error) {
+	return m.preparing, nil
+}
+
+func (m *mockStore) AskQuestion(_ context.Context, about string) (*radar.Question, error) {
+	if q, ok := m.questions[about]; ok {
+		return q, nil
+	}
+	q := &radar.Question{ID: int64(len(m.questions) + 1), About: about, Watched: true}
+	m.questions[about] = q
+	return q, nil
+}
+
+func (m *mockStore) DraftRows(
+	_ context.Context, d radar.Draft, _ []float32, _ float32, _ radar.Reach, _ int,
+) ([]radar.DraftRow, int, error) {
+	m.draftCalls++
+	m.draft = d
+	return m.draftRows, m.draftClose, nil
+}
+
+func (m *mockStore) ListMargins(_ context.Context, _ int64, _ int16, ids []int64) (map[int64]float32, error) {
+	out := map[int64]float32{}
+	for _, id := range ids {
+		if margin, ok := m.margins[id]; ok {
+			out[id] = margin
 		}
 	}
 	return out, nil
+}
+
+// fakeQueue remembers what it was asked to do.
+type fakeQueue struct {
+	topics []int64
+	drafts []radar.Draft
+	err    error
+}
+
+func (q *fakeQueue) CheckTopic(_ context.Context, id int64) error {
+	q.topics = append(q.topics, id)
+	return q.err
+}
+
+func (q *fakeQueue) CheckDraft(_ context.Context, d radar.Draft) error {
+	q.drafts = append(q.drafts, d)
+	return q.err
 }
 
 func (m *mockStore) SetTopicFeedback(_ context.Context, _, topicID, findingID int64, verdict string) error {
 	if _, ok := m.topics[topicID]; !ok {
 		return radar.ErrNotFound
 	}
-	if _, ok := m.findingVecs[findingID]; !ok {
+	if !m.visible[findingID] {
 		return radar.ErrNotFound
 	}
 	if m.feedback[topicID] == nil {
 		m.feedback[topicID] = map[int64]string{}
 	}
 	m.feedback[topicID][findingID] = verdict
-	return nil
-}
-
-func (m *mockStore) ReplaceTopicFeedback(_ context.Context, _, topicID int64, fb []radar.TopicFeedback) error {
-	m.replaceCalled = true
-	m.replaceFeedback = fb
-	m.feedback[topicID] = map[int64]string{}
-	for _, f := range fb {
-		m.feedback[topicID][f.FindingID] = f.Verdict
-	}
 	return nil
 }
 
@@ -208,11 +208,6 @@ func (m *mockStore) DeleteTopicFeedback(_ context.Context, _, topicID, findingID
 
 func (m *mockStore) ListTopicFeedback(_ context.Context, _, _ int64) ([]radar.TopicFeedbackView, error) {
 	return m.listFeedbackItems, nil
-}
-
-func (m *mockStore) StreamMean(_ context.Context, _ int) ([]float32, error) {
-	m.streamMeanCalls++
-	return m.streamMean, nil
 }
 
 func (m *mockStore) AddFeed(_ context.Context, p radar.AddFeedParams) (*radar.Feed, error) {
@@ -292,87 +287,110 @@ var _ radar.StoreAPI = (*mockStore)(nil)
 
 // --- tests ---
 
-func TestService_CreateTopic_Success(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+func TestService_CreateTopic(t *testing.T) {
+	store, queue := newMockStore(), &fakeQueue{}
+	svc := radar.NewService(store, queue, radar.WithJudge(radar.ScoreJudge{}), radar.WithFresh(48*time.Hour))
 
-	thr := float32(0.8)
 	topic, err := svc.CreateTopic(context.Background(), 7, radar.CreateTopicRequest{
-		Name: "AI", Description: "machine learning research", MatchThreshold: &thr,
+		Name: " AI ", Description: " machine learning research ", Except: new(" tutorials "),
+		Feedback: []radar.TopicFeedback{{FindingID: 3, Verdict: radar.VerdictRelevant}},
 	})
 	require.NoError(t, err)
-	require.Equal(t, int64(7), topic.UserID)
-	require.Equal(t, "AI", topic.Name)
-	require.Equal(t, float32(0.8), topic.MatchThreshold)
-	require.True(t, topic.HasEmbedding, "embedding must be set after CreateTopic")
+	require.True(t, topic.Checking)
+	require.Equal(t, radar.CreateTopicParams{
+		UserID: 7, Name: "AI", Description: "machine learning research", Except: new("tutorials"),
+		Feedback: []radar.TopicFeedback{{FindingID: 3, Verdict: radar.VerdictRelevant}},
+	}, store.createTopicParams)
+
+	require.Equal(t, []int64{topic.ID}, store.settled, "what is known already counts at once")
+	require.Equal(t, radar.ScoreJudge{}.Version(), store.settleReach.Judge)
+	require.WithinDuration(t, time.Now().Add(-48*time.Hour), store.settleReach.Fresh, time.Minute)
+	require.WithinDuration(t, time.Now().Add(-90*24*time.Hour), store.settleReach.Since, time.Minute)
+	require.Equal(t, []int64{topic.ID}, queue.topics, "the rest is read in the background")
 }
 
-func TestService_CreateTopic_EmbedsDescriptionOnly(t *testing.T) {
+func TestService_CreateTopic_emptyExceptIsNone(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
-	topic, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
-		Name: "WebAuthn", Description: "webauthn passkeys",
-	})
+	_, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{Description: "Go", Except: new("  ")})
 	require.NoError(t, err)
-
-	expected, _ := emb.Embed(context.Background(), "webauthn passkeys")
-	require.Equal(t, pgvector.NewVector(expected), store.topicEmb[topic.ID],
-		"the name is a label; only the description is embedded")
+	require.Nil(t, store.createTopicParams.Except)
 }
 
-// A topic is matched with its embedding minus the reference centroid.
-func TestService_CreateTopic_StoresMatchVector(t *testing.T) {
+// A topic is saved all the same when the queue does not take it: a sweep finds
+// it later.
+func TestService_CreateTopic_queueDown(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	ctx := context.Background()
+	svc := radar.NewService(store, &fakeQueue{err: errors.New("boom")})
 
-	topic, err := svc.CreateTopic(ctx, 1, radar.CreateTopicRequest{Description: "webauthn passkeys"})
+	_, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{Description: "Go"})
 	require.NoError(t, err)
+	require.Len(t, store.topics, 1)
+}
 
-	raw, _ := emb.Embed(ctx, "webauthn passkeys")
-	centroid, err := radar.NewReference(emb).Centroid(ctx)
-	require.NoError(t, err)
+func TestService_TopicTexts(t *testing.T) {
+	long := func(n int) string { return strings.Repeat("я", n) }
 
-	got := store.topicMatchEmb[topic.ID].Slice()
-	require.Len(t, got, len(raw))
-	for i := range raw {
-		require.InDelta(t, raw[i]-centroid[i], got[i], 1e-6)
+	tests := []struct {
+		name   string
+		req    radar.CreateTopicRequest
+		wantOK bool
+	}{
+		{name: "two letters are a topic", req: radar.CreateTopicRequest{Description: "Go"}, wantOK: true},
+		{name: "one is not", req: radar.CreateTopicRequest{Description: " C "}},
+		{name: "characters count, not bytes", req: radar.CreateTopicRequest{Description: long(2000)}, wantOK: true},
+		{name: "too long", req: radar.CreateTopicRequest{Description: long(2001)}},
+		{name: "except of two letters", req: radar.CreateTopicRequest{Description: "Go", Except: new("AI")}, wantOK: true},
+		{name: "except of one", req: radar.CreateTopicRequest{Description: "Go", Except: new("x")}},
+		{name: "except too long", req: radar.CreateTopicRequest{Description: "Go", Except: new(long(501))}},
+		{name: "name too long", req: radar.CreateTopicRequest{Name: strings.Repeat("x", 201), Description: "Go"}},
+		{name: "a mark without a finding", req: radar.CreateTopicRequest{Description: "Go",
+			Feedback: []radar.TopicFeedback{{Verdict: radar.VerdictRelevant}}}},
+		{name: "a mark without a verdict", req: radar.CreateTopicRequest{Description: "Go",
+			Feedback: []radar.TopicFeedback{{FindingID: 1}}}},
 	}
-}
 
-// The reference centroid is embedded once and shared through WithReference.
-func TestService_WithReference_sharesTheCentroid(t *testing.T) {
-	counter := &countingEmbedder{inner: &embeddings.FakeEmbedder{Dim: 1024}}
-	ref := radar.NewReference(counter)
-	ctx := context.Background()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if tt.wantOK {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorIs(t, err, radar.ErrInvalidInput)
+			}
 
-	_, err := ref.Centroid(ctx)
-	require.NoError(t, err)
-	afterWarmup := counter.calls
+			store := newMockStore()
+			svc := radar.NewService(store, &fakeQueue{})
+			_, err := svc.CreateTopic(context.Background(), 1, tt.req)
+			check(err)
 
-	svc := radar.NewService(newMockStore(), counter, radar.WithReference(ref))
-	_, err = svc.PreviewTopic(ctx, 1, radar.PreviewTopicRequest{Description: "webauthn passkeys"})
-	require.NoError(t, err)
-	require.Equal(t, afterWarmup+1, counter.calls, "only the description is embedded")
-}
+			patch := radar.UpdateTopicRequest{Description: &tt.req.Description, Except: tt.req.Except}
+			if tt.req.Name != "" {
+				patch.Name = &tt.req.Name
+			}
+			if tt.req.Feedback != nil {
+				patch.Feedback = &tt.req.Feedback
+			}
+			_, err = svc.UpdateTopic(context.Background(), 1, 7, patch)
+			check(err)
+			require.Equal(t, tt.wantOK, store.updateTopicCalled)
 
-type countingEmbedder struct {
-	inner embeddings.Client
-	calls int
-}
-
-func (c *countingEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
-	c.calls++
-	return c.inner.Embed(ctx, text)
+			if tt.req.Name == "" {
+				_, err = svc.PreviewTopic(context.Background(), 1, radar.PreviewTopicRequest{
+					Description: tt.req.Description, Except: tt.req.Except, Feedback: tt.req.Feedback,
+				})
+				check(err)
+			}
+		})
+	}
 }
 
 func TestService_CreateTopic_DerivesNameFromDescription(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	topic, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
 		Description: "  Open-weight LLM releases: Llama, Qwen, Mistral  ",
@@ -384,7 +402,7 @@ func TestService_CreateTopic_DerivesNameFromDescription(t *testing.T) {
 
 func TestService_CreateTopic_KeepsExplicitName(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	topic, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
 		Name: "  LLMs ", Description: "Open-weight LLM releases",
@@ -393,64 +411,9 @@ func TestService_CreateTopic_KeepsExplicitName(t *testing.T) {
 	require.Equal(t, "LLMs", topic.Name)
 }
 
-func TestService_CreateTopic_DefaultThreshold(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-
-	topic, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
-		Name: "x", Description: "ten chars long",
-	})
-	require.NoError(t, err)
-	require.Equal(t, float32(0.18), topic.MatchThreshold)
-}
-
-func TestService_CreateTopic_Validation(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-
-	// name too long
-	_, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
-		Name: strings.Repeat("x", 201), Description: "ten chars long",
-	})
-	require.ErrorIs(t, err, radar.ErrInvalidInput)
-
-	// short description
-	_, err = svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
-		Name: "x", Description: "short",
-	})
-	require.ErrorIs(t, err, radar.ErrInvalidInput)
-
-	// out-of-range threshold
-	bad := float32(1.5)
-	_, err = svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
-		Name: "x", Description: "ten chars long", MatchThreshold: &bad,
-	})
-	require.ErrorIs(t, err, radar.ErrInvalidInput)
-}
-
-func TestService_CreateTopic_EmbedderError(t *testing.T) {
-	store := newMockStore()
-	emb := &errEmbedder{err: errors.New("boom")}
-	svc := radar.NewService(store, emb)
-
-	_, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
-		Name: "x", Description: "ten chars long",
-	})
-	require.ErrorIs(t, err, radar.ErrEmbedderUnavailable)
-}
-
-type errEmbedder struct{ err error }
-
-func (e *errEmbedder) Embed(_ context.Context, _ string) ([]float32, error) {
-	return nil, e.err
-}
-
 func TestService_AddGlobalFeed_Defaults(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
 	feed, err := svc.AddGlobalFeed(context.Background(), radar.AddFeedRequest{
 		URL: "https://example.com/feed.xml",
@@ -462,8 +425,7 @@ func TestService_AddGlobalFeed_Defaults(t *testing.T) {
 
 func TestService_AddGlobalFeed_Validation(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.AddGlobalFeed(context.Background(), radar.AddFeedRequest{URL: ""})
 	require.ErrorIs(t, err, radar.ErrInvalidInput)
@@ -486,8 +448,7 @@ func TestService_AddGlobalFeed_Validation(t *testing.T) {
 
 func TestService_AddGlobalFeed_Duplicate(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.AddGlobalFeed(context.Background(), radar.AddFeedRequest{
 		URL: "https://x.example/dup",
@@ -501,7 +462,7 @@ func TestService_AddGlobalFeed_Duplicate(t *testing.T) {
 
 func TestService_AddUserFeed_ReusesCatalogFeed(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	ctx := context.Background()
 
 	// A catalog feed already covers this URL.
@@ -517,7 +478,7 @@ func TestService_AddUserFeed_ReusesCatalogFeed(t *testing.T) {
 
 func TestService_AddUserFeed_CreatesAndSubscribes(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	res, err := svc.AddUserFeed(context.Background(), 42,
 		radar.AddFeedRequest{URL: "https://mine.example/rss"})
@@ -528,7 +489,7 @@ func TestService_AddUserFeed_CreatesAndSubscribes(t *testing.T) {
 
 func TestService_AddUserFeed_QuotaExceeded(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024},
+	svc := radar.NewService(store, &fakeQueue{},
 		radar.WithMaxUserFeeds(1))
 	ctx := context.Background()
 
@@ -541,7 +502,7 @@ func TestService_AddUserFeed_QuotaExceeded(t *testing.T) {
 
 func TestService_UserFeedWritesCarryOwner(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	ctx := context.Background()
 
 	title := "Renamed"
@@ -557,8 +518,7 @@ func TestService_UserFeedWritesCarryOwner(t *testing.T) {
 
 func TestService_Subscribe_Success(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
 	feed, err := svc.AddGlobalFeed(context.Background(), radar.AddFeedRequest{
 		URL: "https://x.example/sub",
@@ -573,8 +533,7 @@ func TestService_Subscribe_Success(t *testing.T) {
 
 func TestService_Subscribe_Idempotent(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
 	feed, _ := svc.AddGlobalFeed(context.Background(), radar.AddFeedRequest{URL: "https://x.example/i"})
 
@@ -586,8 +545,7 @@ func TestService_Subscribe_Idempotent(t *testing.T) {
 
 func TestService_Subscribe_FeedMissing(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.Subscribe(context.Background(), 1, radar.SubscribeRequest{FeedID: 999})
 	require.ErrorIs(t, err, radar.ErrFeedNotFound)
@@ -595,8 +553,7 @@ func TestService_Subscribe_FeedMissing(t *testing.T) {
 
 func TestService_Subscribe_Validation(t *testing.T) {
 	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.Subscribe(context.Background(), 1, radar.SubscribeRequest{FeedID: 0})
 	require.ErrorIs(t, err, radar.ErrInvalidInput)
@@ -634,9 +591,7 @@ func (m *mockStore) UpdateTopic(_ context.Context, _, _ int64, p radar.UpdateTop
 	if p.Description != nil {
 		t.Description = *p.Description
 	}
-	if p.MatchThreshold != nil {
-		t.MatchThreshold = *p.MatchThreshold
-	}
+	t.Except = p.Except
 	if p.IsActive != nil {
 		t.IsActive = *p.IsActive
 	}
@@ -649,13 +604,15 @@ func (m *mockStore) DeleteTopic(_ context.Context, _, _ int64) error {
 	return m.deleteTopicErr
 }
 
-func (m *mockStore) ListMatches(_ context.Context, _ int64, p radar.ListMatchesParams) ([]radar.MatchView, int, error) {
+func (m *mockStore) ListMatches(_ context.Context, _ int64, judge int16, p radar.ListMatchesParams) ([]radar.MatchView, int, error) {
+	m.matchJudge = judge
 	m.listMatchesCalled = true
 	m.listMatchesParams = p
 	return m.listMatchesResult, m.listMatchesTotal, m.listMatchesErr
 }
 
-func (m *mockStore) GetMatch(_ context.Context, _, _ int64) (*radar.MatchView, error) {
+func (m *mockStore) GetMatch(_ context.Context, _ int64, judge int16, _ int64) (*radar.MatchView, error) {
+	m.matchJudge = judge
 	m.getMatchCalled = true
 	return m.getMatchResult, m.getMatchErr
 }
@@ -682,24 +639,13 @@ func (m *mockStore) ListFeeds(_ context.Context, userID int64, p radar.ListFeeds
 	return m.listFeedsResult, m.listFeedsTotal, m.listFeedsErr
 }
 
-func (m *mockStore) PreviewFindings(
-	_ context.Context, userID int64, model radar.TopicModel, exclude []int64, limit int,
-) ([]radar.PreviewMatch, error) {
-	m.previewCalled = true
-	m.previewUserID = userID
-	m.previewModel = model
-	m.previewExclude = exclude
-	m.previewLimit = limit
-	return m.previewResult, m.previewErr
-}
-
 func TestService_ListTopics_passesThrough(t *testing.T) {
 	store := newMockStore()
 	store.listTopicsResult = []radar.TopicWithStats{
 		{Topic: radar.Topic{ID: 1, Name: "A"}},
 		{Topic: radar.Topic{ID: 2, Name: "B"}},
 	}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.ListTopics(context.Background(), 42)
 	require.NoError(t, err)
@@ -710,7 +656,7 @@ func TestService_ListTopics_passesThrough(t *testing.T) {
 func TestService_GetTopic_notFound(t *testing.T) {
 	store := newMockStore()
 	store.getTopicErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.GetTopic(context.Background(), 1, 999)
 	require.ErrorIs(t, err, radar.ErrNotFound)
@@ -718,7 +664,7 @@ func TestService_GetTopic_notFound(t *testing.T) {
 
 func TestService_DeleteTopic_passesThrough(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	require.NoError(t, svc.DeleteTopic(context.Background(), 1, 7))
 	require.True(t, store.deleteTopicCalled)
@@ -731,102 +677,295 @@ func TestService_DeleteTopic_passesThrough(t *testing.T) {
 
 func TestService_UpdateTopic_noFields(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.UpdateTopic(context.Background(), 1, 7, radar.UpdateTopicRequest{})
 	require.ErrorIs(t, err, radar.ErrInvalidInput)
 	require.False(t, store.updateTopicCalled)
 }
 
-func TestService_UpdateTopic_validation(t *testing.T) {
-	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-
-	emptyName := ""
-	_, err := svc.UpdateTopic(context.Background(), 1, 7,
-		radar.UpdateTopicRequest{Name: &emptyName})
-	require.ErrorIs(t, err, radar.ErrInvalidInput)
-
-	bad := float32(1.5)
-	_, err = svc.UpdateTopic(context.Background(), 1, 7,
-		radar.UpdateTopicRequest{MatchThreshold: &bad})
-	require.ErrorIs(t, err, radar.ErrInvalidInput)
-
-	shortDesc := "tiny"
-	_, err = svc.UpdateTopic(context.Background(), 1, 7,
-		radar.UpdateTopicRequest{Description: &shortDesc})
-	require.ErrorIs(t, err, radar.ErrInvalidInput)
-
-	require.False(t, store.updateTopicCalled)
-}
-
-func TestService_UpdateTopic_nameOnly_noEmbed(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-
-	name := "new name"
-	got, err := svc.UpdateTopic(context.Background(), 1, 7,
-		radar.UpdateTopicRequest{Name: &name})
-	require.NoError(t, err)
-	require.Equal(t, "new name", got.Name)
-	require.True(t, store.updateTopicCalled)
-	require.NotNil(t, store.updateTopicParams.Name)
-	require.Equal(t, "new name", *store.updateTopicParams.Name)
-	require.Nil(t, store.updateTopicParams.Description)
-	// embedder was not invoked: UpdateTopicEmbedding stores nothing in mock.
-	// Confirm topicEmb is empty.
-	require.Empty(t, store.topicEmb)
-}
-
-func TestService_UpdateTopic_descriptionTriggersEmbed(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-
-	// updateTopicResult dictates what UpdateTopic returns, and so the
-	// description the embedder is fed.
-	store.updateTopicResult = &radar.Topic{
-		ID: 7, Name: "name", Description: "new long description here",
+func TestService_UpdateTopic(t *testing.T) {
+	tests := []struct {
+		name string
+		req  radar.UpdateTopicRequest
+		want radar.UpdateTopicParams
+		// settles is whether the topic has to be looked at again.
+		settles bool
+	}{
+		{
+			name: "a new name finds nothing new",
+			req:  radar.UpdateTopicRequest{Name: new(" new name ")},
+			want: radar.UpdateTopicParams{Name: new("new name")},
+		},
+		{
+			name:    "other words",
+			req:     radar.UpdateTopicRequest{Description: new(" Go ")},
+			want:    radar.UpdateTopicParams{Description: new("Go")},
+			settles: true,
+		},
+		{
+			name:    "an exception taken away",
+			req:     radar.UpdateTopicRequest{Except: new(" ")},
+			want:    radar.UpdateTopicParams{Except: new("")},
+			settles: true,
+		},
+		{
+			name:    "a topic that goes on",
+			req:     radar.UpdateTopicRequest{IsActive: new(true)},
+			want:    radar.UpdateTopicParams{IsActive: new(true)},
+			settles: true,
+		},
+		{
+			name:    "marks taken back",
+			req:     radar.UpdateTopicRequest{Feedback: &[]radar.TopicFeedback{}},
+			want:    radar.UpdateTopicParams{Feedback: &[]radar.TopicFeedback{}},
+			settles: true,
+		},
 	}
 
-	desc := "new long description here"
-	got, err := svc.UpdateTopic(context.Background(), 1, 7,
-		radar.UpdateTopicRequest{Description: &desc})
-	require.NoError(t, err)
-	require.Equal(t, "new long description here", got.Description)
-	require.True(t, store.updateTopicCalled)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, queue := newMockStore(), &fakeQueue{}
+			store.updateTopicResult = &radar.Topic{ID: 7}
+			svc := radar.NewService(store, queue)
 
-	expected, _ := emb.Embed(context.Background(), "new long description here")
-	require.Equal(t, pgvector.NewVector(expected), store.topicEmb[7])
+			_, err := svc.UpdateTopic(context.Background(), 1, 7, tt.req)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, store.updateTopicParams)
 
-	match, err := radar.NewReference(emb).TopicMatchVector(context.Background(), expected)
-	require.NoError(t, err)
-	require.Equal(t, pgvector.NewVector(match), store.topicMatchEmb[7],
-		"an edited description gets a new match vector too")
+			var want []int64
+			if tt.settles {
+				want = []int64{7}
+			}
+			require.Equal(t, want, store.settled)
+			require.Equal(t, want, queue.topics)
+		})
+	}
 }
 
-func TestService_UpdateTopic_embedderUnavailable(t *testing.T) {
+func TestService_GetTopic_saysHowMuchIsLeft(t *testing.T) {
 	store := newMockStore()
-	store.updateTopicResult = &radar.Topic{
-		ID: 7, Name: "name", Description: "new long description here",
-	}
-	svc := radar.NewService(store, &errEmbedder{err: errors.New("conn refused")})
+	store.unread = 12
+	svc := radar.NewService(store, &fakeQueue{})
 
-	desc := "new long description here"
-	_, err := svc.UpdateTopic(context.Background(), 1, 7,
-		radar.UpdateTopicRequest{Description: &desc})
-	require.ErrorIs(t, err, radar.ErrEmbedderUnavailable)
-	require.True(t, store.updateTopicCalled, "fields are persisted before embed attempt")
+	store.getTopicResult = &radar.TopicWithStats{Topic: radar.Topic{ID: 7}}
+	got, err := svc.GetTopic(context.Background(), 1, 7)
+	require.NoError(t, err)
+	require.Nil(t, got.LeftToCheck)
+
+	store.getTopicResult = &radar.TopicWithStats{Topic: radar.Topic{ID: 7, Checking: true}}
+	got, err = svc.GetTopic(context.Background(), 1, 7)
+	require.NoError(t, err)
+	require.Equal(t, 12, *got.LeftToCheck)
+}
+
+func TestService_TopicFeedback_settlesTheTopic(t *testing.T) {
+	store, queue := newMockStore(), &fakeQueue{}
+	store.topics[7] = &radar.Topic{ID: 7}
+	store.visible[3] = true
+	svc := radar.NewService(store, queue)
+	ctx := context.Background()
+
+	require.ErrorIs(t, svc.SetTopicFeedback(ctx, 1, 7, 3, "maybe"), radar.ErrInvalidInput)
+	require.ErrorIs(t, svc.SetTopicFeedback(ctx, 1, 7, 0, radar.VerdictRelevant), radar.ErrInvalidInput)
+	require.ErrorIs(t, svc.SetTopicFeedback(ctx, 1, 7, 99, radar.VerdictRelevant), radar.ErrNotFound)
+	require.ErrorIs(t, svc.DeleteTopicFeedback(ctx, 1, 7, 3), radar.ErrNotFound)
+	require.Empty(t, store.settled)
+
+	require.NoError(t, svc.SetTopicFeedback(ctx, 1, 7, 3, radar.VerdictRelevant))
+	require.Equal(t, "relevant", store.feedback[7][3])
+	require.NoError(t, svc.DeleteTopicFeedback(ctx, 1, 7, 3))
+	require.Empty(t, store.feedback[7])
+	require.Equal(t, []int64{7, 7}, store.settled)
+	require.Equal(t, []int64{7, 7}, queue.topics)
+}
+
+func TestService_ListTopicFeedback_checksTheTopic(t *testing.T) {
+	store := newMockStore()
+	store.listFeedbackItems = []radar.TopicFeedbackView{{Verdict: radar.VerdictRelevant}}
+	svc := radar.NewService(store, &fakeQueue{})
+
+	_, err := svc.ListTopicFeedback(context.Background(), 1, 7)
+	require.ErrorIs(t, err, radar.ErrNotFound)
+
+	store.getTopicResult = &radar.TopicWithStats{Topic: radar.Topic{ID: 7}}
+	got, err := svc.ListTopicFeedback(context.Background(), 1, 7)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+}
+
+// A feed the user starts to follow may have articles for the topics they have.
+func TestService_Subscribe_rechecksTopics(t *testing.T) {
+	store, queue := newMockStore(), &fakeQueue{}
+	store.rechecked = []int64{4, 5}
+	svc := radar.NewService(store, queue)
+	ctx := context.Background()
+
+	feed, err := svc.AddGlobalFeed(ctx, radar.AddFeedRequest{URL: "https://x.example/f"})
+	require.NoError(t, err)
+	require.Empty(t, queue.topics)
+	_, err = svc.Subscribe(ctx, 1, radar.SubscribeRequest{FeedID: feed.ID})
+	require.NoError(t, err)
+	require.Equal(t, []int64{4, 5}, queue.topics)
+
+	_, err = svc.AddUserFeed(ctx, 1, radar.AddFeedRequest{URL: "https://x.example/f"})
+	require.NoError(t, err)
+	require.Equal(t, []int64{4, 5, 4, 5}, queue.topics, "a feed from the catalog comes with its articles")
+
+	store.recheckErr = errors.New("boom")
+	_, err = svc.Subscribe(ctx, 2, radar.SubscribeRequest{FeedID: feed.ID})
+	require.NoError(t, err, "the subscription stands, the next sweep finds the topics")
+}
+
+func draftRow(id int64, score float32, margin, except *float32) radar.DraftRow {
+	return radar.DraftRow{Score: score, Margin: margin, ExceptMargin: except, Finding: radar.MatchFinding{ID: id}}
+}
+
+func TestService_PreviewTopic_follows(t *testing.T) {
+	store, queue := newMockStore(), &fakeQueue{}
+	svc := radar.NewService(store, queue)
+	ctx := context.Background()
+	preview := func() *radar.TopicPreview {
+		t.Helper()
+		got, err := svc.PreviewTopic(ctx, 7, radar.PreviewTopicRequest{Description: " Go ", Except: new("AI")})
+		require.NoError(t, err)
+		return got
+	}
+
+	// The search model has not seen the draft yet.
+	got := preview()
+	require.Equal(t, &radar.TopicPreview{Status: radar.PreviewReading, Items: []radar.PreviewRow{}}, got)
+	draft := radar.Draft{UserID: 7, QuestionID: 1, ExceptID: 2}
+	require.Equal(t, []radar.Draft{draft}, queue.drafts)
+	require.Zero(t, store.draftCalls)
+
+	// It has, but the author may still be typing: rows without answers.
+	store.questions["Go"].Vec = unitVec(1).Slice()
+	store.draftRows = []radar.DraftRow{draftRow(1, 0.5, nil, nil), draftRow(2, 0.1, nil, nil)}
+	store.draftClose = 1
+	got = preview()
+	require.Equal(t, radar.PreviewChecking, got.Status)
+	require.Equal(t, 1, got.Close)
+	require.Equal(t, []string{"pending", "no"}, rowStandings(got), "far articles are not read")
+	require.Equal(t, draft, store.draft)
+	require.Len(t, queue.drafts, 1, "the judge waits for the text to settle")
+
+	store.questions["Go"].Settled = true
+	preview()
+	require.Len(t, queue.drafts, 1, "and for the exception")
+	store.questions["AI"].Settled = true
+	preview()
+	require.Len(t, queue.drafts, 2)
+
+	store.draftRows[0].Margin = new(float32(2))
+	require.Equal(t, radar.PreviewChecking, preview().Status, "the exception is still to be asked")
+	store.draftRows[0].ExceptMargin = new(float32(-2))
+	got = preview()
+	require.Equal(t, radar.PreviewDone, got.Status)
+	require.Equal(t, []string{"match", "no"}, rowStandings(got))
+	require.InDelta(t, 0.88, *got.Items[0].Confidence, 0.01)
+	require.Nil(t, got.Items[1].Confidence)
+	require.Len(t, queue.drafts, 3)
+}
+
+func rowStandings(p *radar.TopicPreview) []string {
+	out := []string{}
+	for _, r := range p.Items {
+		out = append(out, r.Standing)
+	}
+	return out
+}
+
+func TestService_PreviewTopic_standings(t *testing.T) {
+	yes, doubt, no := new(float32(0.4)), new(float32(-0.5)), new(float32(-3))
+	rows := []radar.DraftRow{
+		draftRow(1, 0.9, new(float32(5)), no),
+		draftRow(2, 0.8, yes, no),
+		draftRow(3, 0.7, doubt, no),
+		draftRow(4, 0.6, no, nil), // the exception does not matter for a no
+		draftRow(5, 0.5, yes, new(float32(0))),
+	}
+
+	tests := []struct {
+		name     string
+		marks    []radar.TopicFeedback
+		want     []string
+		rejected []int64
+		line     float64
+	}{
+		{
+			name:     "without marks",
+			want:     []string{"match", "match", "maybe", "no", "excepted"},
+			rejected: []int64{4},
+			line:     0.5,
+		},
+		{
+			name:  "✗ makes the draft stricter",
+			marks: []radar.TopicFeedback{{FindingID: 2, Verdict: radar.VerdictIrrelevant}},
+			want:  []string{"match", "no", "no", "no", "excepted"},
+			// Not 2: without its mark it would match.
+			rejected: []int64{3, 4},
+			line:     0.69,
+		},
+		{
+			name:     "✓ makes it more generous, and wins against the exception",
+			marks:    []radar.TopicFeedback{{FindingID: 5, Verdict: radar.VerdictRelevant}},
+			want:     []string{"match", "match", "match", "no", "match"},
+			rejected: []int64{4},
+			line:     0.365,
+		},
+		{
+			name:     "a mark on an article nobody has read moves nothing",
+			marks:    []radar.TopicFeedback{{FindingID: 77, Verdict: radar.VerdictIrrelevant}},
+			want:     []string{"match", "match", "maybe", "no", "excepted"},
+			rejected: []int64{4},
+			line:     0.5,
+		},
+		{
+			name:     "a no that is marked ✗ stays rejected",
+			marks:    []radar.TopicFeedback{{FindingID: 4, Verdict: radar.VerdictIrrelevant}},
+			want:     []string{"match", "match", "maybe", "no", "excepted"},
+			rejected: []int64{4},
+			line:     0.52,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newMockStore()
+			store.draftRows = rows
+			store.questions["Go"] = &radar.Question{ID: 1, Vec: unitVec(1).Slice(), Settled: true}
+			store.margins = map[int64]float32{2: *yes, 4: *no, 5: *yes}
+			queue := &fakeQueue{}
+			svc := radar.NewService(store, queue)
+
+			got, err := svc.PreviewTopic(context.Background(), 1, radar.PreviewTopicRequest{
+				Description: "Go", Except: new("AI"), Feedback: tt.marks,
+			})
+			require.NoError(t, err)
+			require.Equal(t, radar.PreviewDone, got.Status)
+			require.Equal(t, tt.want, rowStandings(got))
+			var rejected []int64
+			for _, r := range got.Items {
+				if r.Rejected {
+					rejected = append(rejected, r.Finding.ID)
+				}
+			}
+			require.Equal(t, tt.rejected, rejected)
+			require.InDelta(t, tt.line, got.Line, 0.01)
+			require.Empty(t, queue.drafts, "there is nothing left to read")
+		})
+	}
 }
 
 func TestService_ListMatches_clampLimit(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.ListMatches(context.Background(), radar.ListMatchesParams{UserID: 1, Limit: 200})
 	require.NoError(t, err)
 	require.Equal(t, 100, store.listMatchesParams.Limit)
+	require.Equal(t, radar.StandingMatch, store.listMatchesParams.Standing, "maybes have to be asked for")
 
 	store.listMatchesCalled = false
 	_, err = svc.ListMatches(context.Background(), radar.ListMatchesParams{UserID: 1, Limit: 0})
@@ -844,7 +983,7 @@ func TestService_ListMatches_returnsResult(t *testing.T) {
 	store := newMockStore()
 	store.listMatchesResult = []radar.MatchView{{ID: 1}, {ID: 2}}
 	store.listMatchesTotal = 2
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.ListMatches(context.Background(), radar.ListMatchesParams{UserID: 1, Limit: 10})
 	require.NoError(t, err)
@@ -856,7 +995,7 @@ func TestService_GetMatch_passesThrough(t *testing.T) {
 	store := newMockStore()
 	want := &radar.MatchView{ID: 7, TopicID: 3, TopicName: "T"}
 	store.getMatchResult = want
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.GetMatch(context.Background(), 1, 7)
 	require.NoError(t, err)
@@ -871,7 +1010,7 @@ func TestService_GetMatch_sanitizesArticleHTML(t *testing.T) {
 	store.getMatchResult = &radar.MatchView{ID: 7, Finding: radar.MatchFinding{
 		Content: &radar.FindingContent{HTML: &html, Text: &text},
 	}}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.GetMatch(context.Background(), 1, 7)
 	require.NoError(t, err)
@@ -886,7 +1025,7 @@ func TestService_GetMatch_dropsHTMLThatSanitizesToNothing(t *testing.T) {
 	store.getMatchResult = &radar.MatchView{ID: 7, Finding: radar.MatchFinding{
 		Content: &radar.FindingContent{HTML: &html},
 	}}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.GetMatch(context.Background(), 1, 7)
 	require.NoError(t, err)
@@ -896,7 +1035,7 @@ func TestService_GetMatch_dropsHTMLThatSanitizesToNothing(t *testing.T) {
 func TestService_GetMatch_notFound(t *testing.T) {
 	store := newMockStore()
 	store.getMatchErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.GetMatch(context.Background(), 1, 7)
 	require.True(t, errors.Is(err, radar.ErrNotFound))
@@ -906,7 +1045,7 @@ func TestService_GetFinding_scopesToUser(t *testing.T) {
 	store := newMockStore()
 	want := &radar.MatchFinding{ID: 100, URL: "https://x.example/a"}
 	store.getFindingResult = want
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.GetFinding(context.Background(), 3, 100)
 	require.NoError(t, err)
@@ -921,7 +1060,7 @@ func TestService_GetFinding_sanitizesArticleHTML(t *testing.T) {
 	store.getFindingResult = &radar.MatchFinding{
 		Content: &radar.FindingContent{HTML: &html},
 	}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.GetFinding(context.Background(), 1, 100)
 	require.NoError(t, err)
@@ -931,7 +1070,7 @@ func TestService_GetFinding_sanitizesArticleHTML(t *testing.T) {
 func TestService_GetFinding_notFound(t *testing.T) {
 	store := newMockStore()
 	store.getFindingErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	_, err := svc.GetFinding(context.Background(), 1, 100)
 	require.ErrorIs(t, err, radar.ErrNotFound)
@@ -939,7 +1078,7 @@ func TestService_GetFinding_notFound(t *testing.T) {
 
 func TestService_SetMatchState_validation(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	err := svc.SetMatchState(context.Background(), 1, 9, "foo")
 	require.ErrorIs(t, err, radar.ErrInvalidInput)
@@ -953,7 +1092,7 @@ func TestService_SetMatchState_validation(t *testing.T) {
 func TestService_SetMatchState_propagatesNotFound(t *testing.T) {
 	store := newMockStore()
 	store.updateMatchErr = radar.ErrNotFound
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	err := svc.SetMatchState(context.Background(), 1, 9, "seen")
 	require.ErrorIs(t, err, radar.ErrNotFound)
@@ -963,7 +1102,7 @@ func TestService_LastSweep_passesThrough(t *testing.T) {
 	store := newMockStore()
 	when := time.Date(2026, 5, 14, 12, 0, 0, 0, time.UTC)
 	store.lastSweepResult = &when
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.LastSweep(context.Background(), 1)
 	require.NoError(t, err)
@@ -975,75 +1114,12 @@ func TestService_ListFeeds_clampsPagination(t *testing.T) {
 	store := newMockStore()
 	store.listFeedsResult = []radar.FeedListItem{{Feed: radar.Feed{ID: 1}}}
 	store.listFeedsTotal = 1
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 
 	got, err := svc.ListFeeds(context.Background(), 1, radar.ListFeedsParams{Limit: 0, Offset: -1})
 	require.NoError(t, err)
 	require.Len(t, got.Items, 1)
 	require.Equal(t, 1, got.Total)
-}
-
-func TestService_PreviewTopic_ProbesLikeCreateTopic(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-
-	got, err := svc.PreviewTopic(context.Background(), 7, radar.PreviewTopicRequest{
-		Description: "  webauthn passkeys ",
-	})
-	require.NoError(t, err)
-	require.Equal(t, float32(0.18), got.Threshold)
-
-	require.True(t, store.previewCalled)
-	require.Equal(t, int64(7), store.previewUserID)
-	require.Equal(t, 10, store.previewLimit)
-	require.Empty(t, store.previewExclude)
-
-	raw, _ := emb.Embed(context.Background(), radar.TopicEmbedText("webauthn passkeys"))
-	expected, err := radar.NewReference(emb).TopicMatchVector(context.Background(), raw)
-	require.NoError(t, err)
-	require.Equal(t, expected, store.previewModel.MatchVec,
-		"preview must probe with the match vector CreateTopic stores")
-	require.Zero(t, store.previewModel.Offset)
-}
-
-func TestService_PreviewTopic_ReturnsScoredFindings(t *testing.T) {
-	store := newMockStore()
-	store.previewResult = []radar.PreviewMatch{
-		{Similarity: 0.81, Finding: radar.MatchFinding{ID: 3, URL: "https://x.example/a"}},
-		{Similarity: 0.42, Finding: radar.MatchFinding{ID: 4, URL: "https://x.example/b"}},
-	}
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-
-	got, err := svc.PreviewTopic(context.Background(), 1, radar.PreviewTopicRequest{
-		Description: "ten chars long",
-	})
-	require.NoError(t, err)
-	require.Len(t, got.Items, 2)
-	require.Equal(t, float32(0.81), got.Items[0].Similarity)
-	require.Equal(t, int64(4), got.Items[1].Finding.ID)
-}
-
-func TestService_PreviewTopic_Validation(t *testing.T) {
-	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-
-	_, err := svc.PreviewTopic(context.Background(), 1, radar.PreviewTopicRequest{
-		Description: "short",
-	})
-	require.ErrorIs(t, err, radar.ErrInvalidInput)
-
-	require.False(t, store.previewCalled, "invalid drafts must not reach the embedder or store")
-}
-
-func TestService_PreviewTopic_EmbedderError(t *testing.T) {
-	store := newMockStore()
-	svc := radar.NewService(store, &errEmbedder{err: errors.New("boom")})
-
-	_, err := svc.PreviewTopic(context.Background(), 1, radar.PreviewTopicRequest{
-		Description: "ten chars long",
-	})
-	require.ErrorIs(t, err, radar.ErrEmbedderUnavailable)
 }
 
 func (m *mockStore) Unsubscribe(_ context.Context, userID, feedID int64) error {
@@ -1127,7 +1203,7 @@ func (m *mockStore) SeedSubscriptions(_ context.Context, userID int64) (int, err
 
 func TestService_UpdateGlobalFeed_Validation(t *testing.T) {
 	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
+	svc := radar.NewService(store, &fakeQueue{})
 	ctx := context.Background()
 
 	_, err := svc.UpdateGlobalFeed(ctx, 1, radar.UpdateFeedRequest{})
@@ -1149,202 +1225,4 @@ func TestService_UpdateGlobalFeed_Validation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1800, *store.updateFeedParams.FetchIntervalSeconds)
 	require.False(t, *store.updateFeedParams.IsActive)
-}
-
-// --- learning from marks ---
-
-// markedFindings gives the mock two findings the user can see: one the fake
-// embedder makes close to "webauthn passkeys", one unrelated.
-func markedFindings(t *testing.T, store *mockStore, emb embeddings.Client) (near, far int64) {
-	t.Helper()
-	ctx := context.Background()
-
-	q, _ := emb.Embed(ctx, "webauthn passkeys")
-	other, _ := emb.Embed(ctx, "chess openings")
-	store.findingVecs[1] = q
-	store.findingVecs[2] = other
-	return 1, 2
-}
-
-func TestService_CreateTopic_LearnsFromMarks(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	near, _ := markedFindings(t, store, emb)
-
-	topic, err := svc.CreateTopic(context.Background(), 1, radar.CreateTopicRequest{
-		Description: "webauthn passkeys",
-		Feedback: []radar.TopicFeedback{
-			{FindingID: near, Verdict: radar.VerdictRelevant},
-			{FindingID: near, Verdict: radar.VerdictIrrelevant},
-		},
-	})
-	require.NoError(t, err)
-
-	require.Equal(t, []radar.TopicFeedback{{FindingID: near, Verdict: radar.VerdictIrrelevant}},
-		store.replaceFeedback, "a finding marked twice keeps the last verdict")
-
-	model := store.topicModels[topic.ID]
-	require.Greater(t, model.Cutoff, float32(0.18), "the rejected finding lifted the cutoff")
-	require.Less(t, model.Score(store.findingVecs[near]), model.Cutoff)
-	require.Equal(t, model.Cutoff, topic.MatchCutoff)
-	require.Equal(t, float32(0.18), topic.MatchThreshold, "the user's threshold is kept apart")
-}
-
-func TestService_CreateTopic_RejectsBadMarks(t *testing.T) {
-	svc := radar.NewService(newMockStore(), &embeddings.FakeEmbedder{Dim: 1024})
-	ctx := context.Background()
-
-	for _, fb := range [][]radar.TopicFeedback{
-		{{FindingID: 1, Verdict: "maybe"}},
-		{{FindingID: 0, Verdict: radar.VerdictRelevant}},
-		make([]radar.TopicFeedback, 201),
-	} {
-		_, err := svc.CreateTopic(ctx, 1, radar.CreateTopicRequest{Description: "webauthn passkeys", Feedback: fb})
-		require.ErrorIs(t, err, radar.ErrInvalidInput)
-	}
-}
-
-func TestService_PreviewTopic_LearnsFromMarksAndHidesRejected(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	near, far := markedFindings(t, store, emb)
-
-	got, err := svc.PreviewTopic(context.Background(), 7, radar.PreviewTopicRequest{
-		Description: "webauthn passkeys",
-		Feedback: []radar.TopicFeedback{
-			{FindingID: near, Verdict: radar.VerdictIrrelevant},
-			{FindingID: far, Verdict: radar.VerdictRelevant},
-		},
-	})
-	require.NoError(t, err)
-
-	require.Equal(t, int64(7), store.examplesUserID, "only the user's own findings teach the draft")
-	require.Equal(t, []int64{near}, store.previewExclude)
-	require.Equal(t, store.previewModel.Cutoff, got.Threshold)
-	require.Greater(t, got.Threshold, float32(0.18))
-}
-
-func TestService_SetTopicFeedback_RelearnsTheTopic(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	ctx := context.Background()
-	near, _ := markedFindings(t, store, emb)
-
-	topic, err := svc.CreateTopic(ctx, 1, radar.CreateTopicRequest{Description: "webauthn passkeys"})
-	require.NoError(t, err)
-	require.Equal(t, float32(0.18), store.topicModels[topic.ID].Cutoff)
-
-	require.NoError(t, svc.SetTopicFeedback(ctx, 1, topic.ID, near, radar.VerdictIrrelevant))
-	raised := store.topicModels[topic.ID].Cutoff
-	require.Greater(t, raised, float32(0.18))
-
-	require.NoError(t, svc.DeleteTopicFeedback(ctx, 1, topic.ID, near))
-	require.Equal(t, float32(0.18), store.topicModels[topic.ID].Cutoff, "taking the mark back undoes it")
-
-	require.ErrorIs(t, svc.SetTopicFeedback(ctx, 1, topic.ID, near, "maybe"), radar.ErrInvalidInput)
-	require.ErrorIs(t, svc.SetTopicFeedback(ctx, 1, topic.ID, 99, radar.VerdictRelevant), radar.ErrNotFound)
-	require.ErrorIs(t, svc.DeleteTopicFeedback(ctx, 1, topic.ID, near), radar.ErrNotFound)
-}
-
-func TestService_UpdateTopic_FeedbackOnlyRelearnsWithoutEmbedding(t *testing.T) {
-	store := newMockStore()
-	inner := &embeddings.FakeEmbedder{Dim: 1024}
-	counter := &countingEmbedder{inner: inner}
-	svc := radar.NewService(store, counter)
-	ctx := context.Background()
-	near, _ := markedFindings(t, store, inner)
-
-	topic, err := svc.CreateTopic(ctx, 1, radar.CreateTopicRequest{Description: "webauthn passkeys"})
-	require.NoError(t, err)
-	store.getTopicResult = &radar.TopicWithStats{Topic: *topic}
-	embedded := counter.calls
-
-	fb := []radar.TopicFeedback{{FindingID: near, Verdict: radar.VerdictIrrelevant}}
-	got, err := svc.UpdateTopic(ctx, 1, topic.ID, radar.UpdateTopicRequest{Feedback: &fb})
-	require.NoError(t, err)
-
-	require.False(t, store.updateTopicCalled, "no topic field changed")
-	require.True(t, store.replaceCalled)
-	require.Equal(t, embedded, counter.calls, "the stored embedding is reused")
-	require.Greater(t, got.MatchCutoff, float32(0.18))
-
-	// An empty list forgets the marks.
-	empty := []radar.TopicFeedback{}
-	got, err = svc.UpdateTopic(ctx, 1, topic.ID, radar.UpdateTopicRequest{Feedback: &empty})
-	require.NoError(t, err)
-	require.Equal(t, float32(0.18), got.MatchCutoff)
-}
-
-func TestService_UpdateTopic_ThresholdMovesTheCutoff(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	ctx := context.Background()
-
-	topic, err := svc.CreateTopic(ctx, 1, radar.CreateTopicRequest{Description: "webauthn passkeys"})
-	require.NoError(t, err)
-
-	thr := float32(0.3)
-	store.updateTopicResult = &radar.Topic{ID: topic.ID, Description: topic.Description, MatchThreshold: thr}
-	got, err := svc.UpdateTopic(ctx, 1, topic.ID, radar.UpdateTopicRequest{MatchThreshold: &thr})
-	require.NoError(t, err)
-	require.Equal(t, float32(0.3), got.MatchCutoff)
-}
-
-func TestService_StreamMeanIsFetchedForConfirmedMarksOnlyAndCached(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	ctx := context.Background()
-	near, far := markedFindings(t, store, emb)
-	store.streamMean = make([]float32, 1024)
-	store.streamMean[0] = 0.1
-
-	topic, err := svc.CreateTopic(ctx, 1, radar.CreateTopicRequest{Description: "webauthn passkeys"})
-	require.NoError(t, err)
-
-	require.NoError(t, svc.SetTopicFeedback(ctx, 1, topic.ID, near, radar.VerdictIrrelevant))
-	require.Zero(t, store.streamMeanCalls, "✗ alone does not move the topic")
-
-	// ✓ on an unrelated finding moves the topic away from its description.
-	require.NoError(t, svc.SetTopicFeedback(ctx, 1, topic.ID, far, radar.VerdictRelevant))
-	require.NoError(t, svc.DeleteTopicFeedback(ctx, 1, topic.ID, near))
-	require.Equal(t, 1, store.streamMeanCalls)
-	require.NotZero(t, store.topicModels[topic.ID].Offset)
-}
-
-func TestService_ListTopicFeedback_checksTheTopic(t *testing.T) {
-	store := newMockStore()
-	svc := radar.NewService(store, &embeddings.FakeEmbedder{Dim: 1024})
-	ctx := context.Background()
-
-	_, err := svc.ListTopicFeedback(ctx, 1, 7)
-	require.ErrorIs(t, err, radar.ErrNotFound)
-
-	store.getTopicResult = &radar.TopicWithStats{Topic: radar.Topic{ID: 7}}
-	store.listFeedbackItems = []radar.TopicFeedbackView{{Verdict: radar.VerdictRelevant}}
-	items, err := svc.ListTopicFeedback(ctx, 1, 7)
-	require.NoError(t, err)
-	require.Len(t, items, 1)
-}
-
-func TestService_ReembedTopic_KeepsWhatMarksTaught(t *testing.T) {
-	store := newMockStore()
-	emb := &embeddings.FakeEmbedder{Dim: 1024}
-	svc := radar.NewService(store, emb)
-	ctx := context.Background()
-	near, _ := markedFindings(t, store, emb)
-
-	topic, err := svc.CreateTopic(ctx, 1, radar.CreateTopicRequest{
-		Description: "webauthn passkeys",
-		Feedback:    []radar.TopicFeedback{{FindingID: near, Verdict: radar.VerdictIrrelevant}},
-	})
-	require.NoError(t, err)
-	learned := store.topicModels[topic.ID]
-
-	require.NoError(t, svc.ReembedTopic(ctx, topic.ID))
-	require.Equal(t, learned, store.topicModels[topic.ID])
 }

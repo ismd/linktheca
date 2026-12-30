@@ -1,20 +1,17 @@
-export const TOPIC_DESCRIPTION_PLACEHOLDER =
-  "New releases and benchmarks of open-weight LLMs: Llama, Qwen, Mistral, DeepSeek";
+export const TOPIC_DESCRIPTION_PLACEHOLDER = "Docker images for pentest";
+export const TOPIC_EXCEPT_PLACEHOLDER = "Optional, for example: job offers";
 
 /**
- * How to phrase a topic so the embedding finds what the user means. Radar
- * compares the description with each article's text, so it should read like
- * the article itself rather than like a search request.
+ * How to phrase a topic. Radar reads each article that comes close and answers
+ * whether it is about the topic, so it helps to name the subject the way one
+ * would to a person.
  */
 export function TopicWritingTips({ id }: { id: string }) {
   return (
     <ul id={id} className="font-body text-sm text-muted-foreground flex flex-col gap-0.5">
-      <li>Write it like the headline of an article you&rsquo;d want to read.</li>
-      <li>Name concrete things: products, projects, people, places.</li>
-      <li>
-        One subject per topic. &ldquo;Not about X&rdquo; won&rsquo;t filter X out: mark such
-        articles &#x2717; instead.
-      </li>
+      <li>A few words are enough: name the subject the way you&rsquo;d tell a friend.</li>
+      <li>One subject per topic. Two interests make two topics.</li>
+      <li>What gets in the way goes under &ldquo;Except&rdquo;, not in here.</li>
     </ul>
   );
 }

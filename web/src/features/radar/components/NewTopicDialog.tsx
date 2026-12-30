@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
+import { useNavigate } from "react-router";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { toast } from "sonner";
@@ -11,39 +12,20 @@ import {
   DialogFooter,
   DialogDescription,
 } from "@/shared/ui/dialog";
-import { Label } from "@/shared/ui/label";
 import { Button } from "@/shared/ui/button";
-import { ApiError } from "@/shared/api/errors";
+import { topicSaveError, topicTexts } from "../topic-form";
 import { useNewTopicStore } from "../use-new-topic-store";
 import { useCreateTopic } from "../use-mutations";
+import { TopicFields } from "./TopicFields";
 import { TopicPreviewPanel } from "./TopicPreviewPanel";
-import { TOPIC_DESCRIPTION_PLACEHOLDER, TopicWritingTips } from "./TopicWritingTips";
 import type { TopicMark } from "../types";
 
-const schema = z.object({
-  description: z
-    .string()
-    .trim()
-    .min(10, "Write at least 10 characters")
-    .max(2000, "Too long — keep it to a few sentences"),
-});
+const schema = z.object(topicTexts);
 type FormValues = z.infer<typeof schema>;
-
-function mapError(err: unknown): string {
-  if (err instanceof ApiError) {
-    if (err.code === "embedder_unavailable") {
-      return "Embedder is currently unavailable. Try again in a moment.";
-    }
-    if (err.status === 400) {
-      return err.message || "Invalid input";
-    }
-    return "Could not save — please try again";
-  }
-  return "Could not save — please try again";
-}
 
 function NewTopicForm({ onClose }: { onClose: () => void }) {
   const create = useCreateTopic();
+  const navigate = useNavigate();
   const {
     register,
     handleSubmit,
@@ -51,20 +33,22 @@ function NewTopicForm({ onClose }: { onClose: () => void }) {
     formState: { errors },
   } = useForm<FormValues>({
     resolver: zodResolver(schema),
-    defaultValues: { description: "" },
+    defaultValues: { description: "", except: "" },
   });
-  const draftDescription = useWatch({ control, name: "description" });
+  const [description, except] = useWatch({ control, name: ["description", "except"] });
   const [marks, setMarks] = useState<TopicMark[]>([]);
   const [topError, setTopError] = useState<string | null>(null);
 
-  const onSubmit = handleSubmit(async ({ description }) => {
+  const onSubmit = handleSubmit(async (texts) => {
     setTopError(null);
     try {
-      await create.mutateAsync({ description, marks });
+      const topic = await create.mutateAsync({ ...texts, marks });
       toast.success("Saved");
       onClose();
+      // Its page shows what Radar finds in the stored articles as it reads them.
+      navigate(`/radar/topics/${topic.id}`);
     } catch (err) {
-      setTopError(mapError(err));
+      setTopError(topicSaveError(err));
     }
   });
 
@@ -79,28 +63,17 @@ function NewTopicForm({ onClose }: { onClose: () => void }) {
         </div>
       )}
 
-      <div className="flex flex-col gap-2">
-        <Label htmlFor="new-topic-desc" className="label-sc text-ink-3">
-          What to watch for
-        </Label>
-        <textarea
-          id="new-topic-desc"
-          rows={4}
-          placeholder={TOPIC_DESCRIPTION_PLACEHOLDER}
-          className="border border-rule bg-paper px-3 py-2 font-body text-base placeholder:text-muted-foreground/70 focus:outline-none focus:ring-2 focus:ring-ink/10"
-          aria-invalid={errors.description ? "true" : "false"}
-          aria-describedby="new-topic-tips"
-          disabled={create.isPending}
-          {...register("description")}
-        />
-        {errors.description && (
-          <p className="text-sm text-vermillion-dark">{errors.description.message}</p>
-        )}
-        <TopicWritingTips id="new-topic-tips" />
-      </div>
+      <TopicFields
+        id="new-topic"
+        description={register("description")}
+        except={register("except")}
+        errors={errors}
+        disabled={create.isPending}
+      />
 
       <TopicPreviewPanel
-        description={draftDescription}
+        description={description}
+        except={except}
         marks={marks}
         onMarksChange={setMarks}
       />
@@ -132,7 +105,7 @@ export function NewTopicDialog() {
         <DialogHeader>
           <DialogTitle className="display-tight text-3xl">New topic</DialogTitle>
           <DialogDescription className="label-sc text-muted-foreground">
-            A sentence or two is enough. The first words become its name — rename it any time.
+            The first words become its name — rename it any time.
           </DialogDescription>
         </DialogHeader>
         {isOpen && <NewTopicForm onClose={close} />}

@@ -9,41 +9,37 @@ services:
     volumes:
       - linktheca_pg_data:/var/lib/postgresql
 
-  tei:
-    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
-    restart: unless-stopped
-    command:
-      - --model-id=BAAI/bge-m3
-      - --port=8080
-      - --max-batch-tokens=1024
-      - --tokenization-workers=2
-    mem_limit: 4g
-    volumes:
-      - linktheca_tei_data:/data
+  models:
+    extends:
+      file: compose.models.yaml
+      service: models
 
   backend:
     image: ghcr.io/ismd/linktheca-backend:${LINKTHECA_TAG:-latest}
     restart: unless-stopped
     depends_on:
       - postgres
-      - tei
+      - models
     environment:
       LINKTHECA_DB_DSN: postgres://linktheca:${POSTGRES_PASSWORD}@postgres:5432/linktheca?sslmode=disable
       LINKTHECA_JWT_SECRET: ${JWT_SECRET:?required}
       LINKTHECA_JWT_ACCESS_TTL: ${LINKTHECA_JWT_ACCESS_TTL:-15m}
       LINKTHECA_JWT_REFRESH_TTL: ${LINKTHECA_JWT_REFRESH_TTL:-720h}
-      LINKTHECA_TEI_URL: http://tei:8080
-      LINKTHECA_TEI_TIMEOUT: ${LINKTHECA_TEI_TIMEOUT:-30s}
       LINKTHECA_LOG_FORMAT: ${LINKTHECA_LOG_FORMAT:-json}
       LINKTHECA_LOG_LEVEL: ${LINKTHECA_LOG_LEVEL:-info}
       LINKTHECA_REGISTRATION_ENABLED: ${LINKTHECA_REGISTRATION_ENABLED:-true}
+      LINKTHECA_SITE_ENABLED: ${LINKTHECA_SITE_ENABLED:-true}
       LINKTHECA_RADAR_ENABLED: ${LINKTHECA_RADAR_ENABLED:-true}
+      LINKTHECA_RADAR_QUEUES: ${LINKTHECA_RADAR_QUEUES:-all}
+      LINKTHECA_RADAR_MODELS_URL: ${LINKTHECA_RADAR_MODELS_URL:-http://models:8080}
+      LINKTHECA_RADAR_MODELS_TIMEOUT: ${LINKTHECA_RADAR_MODELS_TIMEOUT:-3m}
+      LINKTHECA_RADAR_MODEL_WORKERS: ${LINKTHECA_RADAR_MODEL_WORKERS:-1}
+      LINKTHECA_RADAR_JUDGE_ENABLED: ${LINKTHECA_RADAR_JUDGE_ENABLED:-true}
       LINKTHECA_RADAR_SCHEDULER_INTERVAL: ${LINKTHECA_RADAR_SCHEDULER_INTERVAL:-5m}
       LINKTHECA_RADAR_MAX_WORKERS: ${LINKTHECA_RADAR_MAX_WORKERS:-5}
       LINKTHECA_RADAR_MAX_USER_FEEDS: ${LINKTHECA_RADAR_MAX_USER_FEEDS:-20}
       LINKTHECA_RADAR_FETCH_CONTENT: ${LINKTHECA_RADAR_FETCH_CONTENT:-true}
       LINKTHECA_RADAR_FETCH_WORKERS: ${LINKTHECA_RADAR_FETCH_WORKERS:-3}
-      LINKTHECA_RADAR_EMBED_WORKERS: ${LINKTHECA_RADAR_EMBED_WORKERS:-2}
       LINKTHECA_RADAR_FETCH_HOST_INTERVAL: ${LINKTHECA_RADAR_FETCH_HOST_INTERVAL:-2s}
       LINKTHECA_RADAR_CONTENT_RETENTION: ${LINKTHECA_RADAR_CONTENT_RETENTION:-336h}
       LINKTHECA_FETCH_ALLOW_PRIVATE_NETWORKS: ${LINKTHECA_FETCH_ALLOW_PRIVATE_NETWORKS:-false}
@@ -70,5 +66,5 @@ services:
 
 volumes:
   linktheca_pg_data:
-  linktheca_tei_data:
+  linktheca_models:
   linktheca_media:

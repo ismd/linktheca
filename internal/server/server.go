@@ -15,15 +15,12 @@ import (
 	coreauth "github.com/ismd/linktheca/internal/core/auth"
 	"github.com/ismd/linktheca/internal/core/config"
 	"github.com/ismd/linktheca/internal/core/content"
-	"github.com/ismd/linktheca/internal/core/embeddings"
 	"github.com/ismd/linktheca/internal/core/httpx"
 	"github.com/ismd/linktheca/internal/core/media"
 	"github.com/ismd/linktheca/internal/core/netsafe"
 	"github.com/ismd/linktheca/internal/library"
 	"github.com/ismd/linktheca/internal/radar"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
 )
 
 type Deps struct {
@@ -34,19 +31,28 @@ type Deps struct {
 }
 
 // RadarDeps is wired by the caller (cmd/linktheca-server) when Radar is enabled.
-// It owns the River client lifecycle.
 type RadarDeps struct {
-	Embedder embeddings.Client
-	// Reference is shared with the River workers; nil makes the service
-	// embed its own.
-	Reference *radar.Reference
-	River     *river.Client[pgx.Tx]
-	Workers   *river.Workers
+	// Queue takes the work that needs a model.
+	Queue radar.Queue
+	// Judge is the one the workers use, here or on other nodes.
+	Judge radar.Judge
 }
 
 func New(deps Deps) *http.Server {
 	logger := deps.Logger
 	cfg := deps.Config
+
+	r := chi.NewRouter()
+	srv := &http.Server{
+		Addr:              cfg.HTTPAddr,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	if !cfg.SiteEnabled {
+		r.Get("/healthz", healthHandler)
+		return srv
+	}
 
 	issuer := coreauth.NewJWTIssuer(cfg.JWTSecret, cfg.JWTAccessTTL)
 
@@ -81,8 +87,6 @@ func New(deps Deps) *http.Server {
 	libSvc := library.NewService(libStore, extractor, fetcher)
 	libHTTP := library.NewHTTP(libSvc)
 
-	r := chi.NewRouter()
-
 	r.Use(httpx.RequestID)
 	r.Use(httpx.RequestLogger(logger))
 	r.Use(httpx.Recover(logger))
@@ -98,9 +102,7 @@ func New(deps Deps) *http.Server {
 		}))
 	}
 
-	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("ok"))
-	})
+	r.Get("/healthz", healthHandler)
 
 	// Downloaded assets, served straight off disk. Unauthenticated by design: in
 	// the bundled deployment nginx serves these paths from the shared volume
@@ -142,8 +144,9 @@ func New(deps Deps) *http.Server {
 
 	if cfg.RadarEnabled && deps.Radar != nil {
 		radarStore := radar.NewStore(deps.DB)
-		radarSvc := radar.NewService(radarStore, deps.Radar.Embedder,
-			radar.WithReference(deps.Radar.Reference),
+		radarSvc := radar.NewService(radarStore, deps.Radar.Queue,
+			radar.WithJudge(deps.Radar.Judge),
+			radar.WithFresh(cfg.RadarContentRetention),
 			radar.WithMaxUserFeeds(cfg.RadarMaxUserFeeds))
 		radarHTTP := radar.NewHTTP(radarSvc)
 
@@ -200,13 +203,11 @@ func New(deps Deps) *http.Server {
 		r.HandleFunc("/admin/radar/*", radar.DisabledHandler)
 	}
 
-	srv := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           r,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
 	return srv
+}
+
+func healthHandler(w http.ResponseWriter, _ *http.Request) {
+	_, _ = w.Write([]byte("ok"))
 }
 
 // serveMediaFile serves a single downloaded file out of dir. Only a bare file

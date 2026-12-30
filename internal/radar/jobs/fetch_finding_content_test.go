@@ -17,7 +17,6 @@ import (
 	"github.com/ismd/linktheca/internal/testing/testdb"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 	"github.com/stretchr/testify/require"
 )
 
@@ -144,7 +143,7 @@ func (fx *fetchFixture) worker(allowPrivate bool, pacer jobs.Pacer) *jobs.FetchF
 
 func fetchJob(id int64, attempt int, args jobs.FetchFindingContentArgs) *river.Job[jobs.FetchFindingContentArgs] {
 	return &river.Job[jobs.FetchFindingContentArgs]{
-		JobRow: &rivertype.JobRow{ID: id, Attempt: attempt, MaxAttempts: 3},
+		JobRow: row(id, attempt),
 		Args:   args,
 	}
 }
@@ -195,7 +194,7 @@ func TestFetchFindingContent_StoresPageAndQueuesEmbed(t *testing.T) {
 	require.Nil(t, rec.Image, "Radar does not download images")
 
 	require.Equal(t, 1, s.hitCount("/robots.txt"))
-	fx.requireEmbedQueued(t, jobs.EmbedFindingArgs{FindingID: id})
+	fx.requireEmbedQueued(t, jobs.EmbedFindingArgs{FindingID: id, Again: true})
 }
 
 func TestFetchFindingContent_PermanentFailureFallsBackAtOnce(t *testing.T) {
@@ -302,7 +301,7 @@ func TestFetchFindingContent_ReusesAStoredPage(t *testing.T) {
 	require.Equal(t, &rec.ID, fx.contentID(t, id))
 	require.Zero(t, s.hitCount("/robots.txt"))
 	require.Zero(t, s.hitCount("/post"))
-	fx.requireEmbedQueued(t, jobs.EmbedFindingArgs{FindingID: id})
+	fx.requireEmbedQueued(t, jobs.EmbedFindingArgs{FindingID: id, Again: true})
 }
 
 func TestFetchFindingContent_SnoozesWhileTheHostIsBusy(t *testing.T) {
@@ -325,17 +324,6 @@ func TestFetchFindingContent_SnoozesWhileTheHostIsBusy(t *testing.T) {
 	require.Len(t, fx.inserter.calls, 1, "only the first finding moved on")
 }
 
-func TestFetchFindingContent_PassesBackfillFlagsOn(t *testing.T) {
-	fx := newFetchFixture(t)
-	s := newSite(t, map[string]page{"/post": htmlPage(articlePage("Rust 2.0", articleText))})
-	id := fx.finding(t, s.URL+"/post")
-	args := jobs.FetchFindingContentArgs{FindingID: id, Reembed: true, SkipMatch: true}
-
-	require.NoError(t, fx.worker(true, nil).Work(context.Background(), fetchJob(1, 1, args)))
-
-	fx.requireEmbedQueued(t, jobs.EmbedFindingArgs{FindingID: id, Reembed: true, SkipMatch: true})
-}
-
 func TestFetchFindingContent_FindingAlreadyHasContent(t *testing.T) {
 	fx := newFetchFixture(t)
 	s := newSite(t, map[string]page{"/post": htmlPage(articlePage("Rust 2.0", articleText))})
@@ -346,7 +334,9 @@ func TestFetchFindingContent_FindingAlreadyHasContent(t *testing.T) {
 	require.NoError(t, w.Work(context.Background(), fetchJob(2, 1, jobs.FetchFindingContentArgs{FindingID: id})))
 
 	require.Equal(t, 1, s.hitCount("/post"))
-	require.Len(t, fx.inserter.calls, 2)
+	require.Equal(t, []river.JobArgs{
+		jobs.EmbedFindingArgs{FindingID: id, Again: true}, jobs.EmbedFindingArgs{FindingID: id},
+	}, fx.inserter.calls, "only a page that is new asks for a new vector")
 }
 
 func TestFetchFindingContent_DeletedFindingIsDone(t *testing.T) {

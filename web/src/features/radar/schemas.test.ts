@@ -19,24 +19,25 @@ describe("radar schemas", () => {
       user_id: 7,
       name: "Topic",
       description: "Desc",
-      match_threshold: 0.55,
+      except: null,
       is_active: true,
-      has_embedding: true,
+      checking: false,
       created_at: "2026-05-01T10:00:00Z",
       updated_at: "2026-05-02T10:00:00Z",
       stats: {
         new_count: 3,
         total_count: 10,
         source_count: 2,
-        last_match_at: "2026-05-18T09:00:00Z",
+        last_match_at: "2026-05-18T09:00:00Z", maybe_count: 0,
       },
     });
     const t = mapTopicWithStats(raw);
     expect(t.id).toBe(1);
     expect(t.userId).toBe(7);
-    expect(t.matchThreshold).toBe(0.55);
+    expect(t.except).toBeNull();
     expect(t.isActive).toBe(true);
-    expect(t.hasEmbedding).toBe(true);
+    expect(t.checking).toBe(false);
+    expect(t.leftToCheck).toBeNull();
     expect(t.createdAt).toBeInstanceOf(Date);
     expect(t.stats.newCount).toBe(3);
     expect(t.stats.totalCount).toBe(10);
@@ -47,9 +48,9 @@ describe("radar schemas", () => {
   it("mapTopicWithStats handles null last_match_at", () => {
     const raw = RawTopicWithStatsSchema.parse({
       id: 1, user_id: 7, name: "T", description: "D",
-      match_threshold: 0.55, is_active: true, has_embedding: false,
+      except: null, is_active: true, checking: false,
       created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
-      stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null },
+      stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null, maybe_count: 0 },
     });
     expect(mapTopicWithStats(raw).stats.lastMatchAt).toBeNull();
   });
@@ -57,7 +58,7 @@ describe("radar schemas", () => {
   it("mapMatchView converts nested finding + dates", () => {
     const raw = RawMatchViewSchema.parse({
       id: 42, topic_id: 7, topic_name: "T",
-      similarity: 0.7, state: "new",
+      standing: "match", confidence: 0.88, state: "new",
       matched_at: "2026-05-18T10:00:00Z",
       finding: {
         id: 100, feed_id: 5, feed_title: "Feed",
@@ -79,7 +80,7 @@ describe("radar schemas", () => {
   it("mapMatchView maps the downloaded article", () => {
     const raw = RawMatchViewSchema.parse({
       id: 42, topic_id: 7, topic_name: "T",
-      similarity: 0.7, state: "new",
+      standing: "match", confidence: 0.88, state: "new",
       matched_at: "2026-05-18T10:00:00Z",
       finding: {
         id: 100, feed_id: 5, feed_title: "Feed",
@@ -138,35 +139,27 @@ describe("RawFeedListItemSchema", () => {
     expect(mapFeedListItem(RawFeedListItemSchema.parse(raw)).title).toBeNull();
   });
 
-  it("mapTopicWithStats carries the learned cutoff and the mark counts", () => {
-    const base = {
-      id: 1, user_id: 7, name: "Topic", description: "Desc",
-      match_threshold: 0.18, is_active: true, has_embedding: true,
+  it("mapTopicWithStats carries the exception, the check and the counts", () => {
+    const topic = mapTopicWithStats(RawTopicWithStatsSchema.parse({
+      id: 1, user_id: 7, name: "Topic", description: "Desc", except: "Job offers",
+      strictness: 1.2, is_active: true, checking: true, left_to_check: 12,
       created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
-    };
-    const learned = mapTopicWithStats(RawTopicWithStatsSchema.parse({
-      ...base,
-      match_cutoff: 0.27,
       stats: {
         new_count: 0, total_count: 0, source_count: 0, last_match_at: null,
-        marked_relevant: 2, marked_irrelevant: 3,
+        maybe_count: 4, marked_relevant: 2, marked_irrelevant: 3,
       },
     }));
-    expect(learned.matchCutoff).toBe(0.27);
-    expect(learned.stats.markedRelevant).toBe(2);
-    expect(learned.stats.markedIrrelevant).toBe(3);
-
-    const plain = mapTopicWithStats(RawTopicWithStatsSchema.parse({
-      ...base,
-      stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null },
-    }));
-    expect(plain.matchCutoff).toBe(0.18);
-    expect(plain.stats.markedRelevant).toBe(0);
+    expect(topic.except).toBe("Job offers");
+    expect(topic.checking).toBe(true);
+    expect(topic.leftToCheck).toBe(12);
+    expect(topic.stats.maybeCount).toBe(4);
+    expect(topic.stats.markedRelevant).toBe(2);
+    expect(topic.stats.markedIrrelevant).toBe(3);
   });
 
   it("mapMatchView carries the user's verdict", () => {
     const raw = {
-      id: 42, topic_id: 7, topic_name: "T", similarity: 0.3, state: "seen",
+      id: 42, topic_id: 7, topic_name: "T", standing: "match", confidence: 0.88, state: "seen",
       matched_at: "2026-05-18T10:00:00Z",
       finding: {
         id: 100, feed_id: 5, feed_title: null, url: "https://x.example/a", title: null,

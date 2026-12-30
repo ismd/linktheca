@@ -69,16 +69,17 @@ func NewFetchFindingContentWorker(
 func (w *FetchFindingContentWorker) SetInserter(i Inserter) { w.inserter = i }
 
 func (w *FetchFindingContentWorker) Work(ctx context.Context, job *river.Job[FetchFindingContentArgs]) error {
-	args := job.Args
+	id := job.Args.FindingID
 
-	f, err := w.store.GetFindingForFetch(ctx, args.FindingID)
+	f, err := w.store.GetFindingForFetch(ctx, id)
 	if errors.Is(err, radar.ErrNotFound) {
 		return nil // deleted together with its feed
 	}
 	if err != nil {
-		return fmt.Errorf("get finding %d: %w", args.FindingID, err)
+		return fmt.Errorf("get finding %d: %w", id, err)
 	}
 
+	embed := EmbedFindingArgs{FindingID: f.ID}
 	if f.ContentID == nil {
 		contentID, err := w.fetch(ctx, job, f)
 
@@ -95,6 +96,7 @@ func (w *FetchFindingContentWorker) Work(ctx context.Context, job *river.Job[Fet
 			if err := w.store.SetFindingContent(ctx, f.ID, contentID); err != nil {
 				return fmt.Errorf("link content to finding %d: %w", f.ID, err)
 			}
+			embed.Again = true // it may have a vector made without the page
 		}
 	}
 
@@ -102,7 +104,6 @@ func (w *FetchFindingContentWorker) Work(ctx context.Context, job *river.Job[Fet
 		return nil
 	}
 
-	embed := EmbedFindingArgs{FindingID: f.ID, Reembed: args.Reembed, SkipMatch: args.SkipMatch}
 	if _, err := w.inserter.Insert(ctx, embed, nil); err != nil {
 		return fmt.Errorf("enqueue embed for finding %d: %w", f.ID, err)
 	}

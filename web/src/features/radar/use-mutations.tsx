@@ -75,19 +75,23 @@ export function useUpdateTopic() {
   });
 }
 
-/** What a changed mark touches: the topic's counts and cutoff, its marks, and
- * the match lists a ✗ hides a match from. */
+/** What a changed mark touches: its topic's marks, counts and line, and with
+ * the line any of the topic's articles. */
 function invalidateMarks(qc: ReturnType<typeof useQueryClient>, topicId: number) {
-  qc.invalidateQueries({ queryKey: radarKeys.topicMarks(topicId) });
-  qc.invalidateQueries({ queryKey: radarKeys.topic(topicId) });
-  qc.invalidateQueries({ queryKey: radarKeys.topics });
-  qc.invalidateQueries({ queryKey: ["radar", "matches"] });
-  qc.invalidateQueries({ queryKey: ["radar", "match"] });
+  const keys = [
+    radarKeys.topicMarks(topicId),
+    radarKeys.topic(topicId),
+    radarKeys.topics,
+    ["radar", "matches"],
+    ["radar", "match"],
+  ];
+  return Promise.all(keys.map((queryKey) => qc.invalidateQueries({ queryKey })));
 }
 
 type MarkArgs = { topicId: number; findingId: number; verdict: Verdict | null };
 
-/** Sets the user's verdict on a finding for a topic; null takes it back. */
+/** Sets the user's verdict on a finding for a topic; null takes it back.
+ * Pending until what is on screen has been read again. */
 export function useSetTopicMark() {
   const qc = useQueryClient();
   return useMutation({
@@ -104,7 +108,7 @@ function patchTopic(t: TopicWithStats, input: UpdateTopicInput): TopicWithStats 
     ...t,
     name: input.name ?? t.name,
     description: input.description ?? t.description,
-    matchThreshold: input.matchThreshold ?? t.matchThreshold,
+    except: input.except === undefined ? t.except : input.except || null,
     isActive: input.isActive ?? t.isActive,
   };
 }

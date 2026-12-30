@@ -6,15 +6,8 @@ import { ApiError } from "@/shared/api/errors";
 import { saveLink } from "@/features/library/api";
 import { relativeFromNow, readingTimeLabel } from "@/features/library/time";
 import { ArticleBody } from "@/shared/ui/article-body";
+import { findingSource } from "../finding";
 import type { MatchFinding } from "../types";
-
-function host(u: string): string {
-  try {
-    return new URL(u).host.replace(/^www\./, "");
-  } catch {
-    return u;
-  }
-}
 
 export function ReaderSkeleton({ label }: { label: string }) {
   return (
@@ -64,7 +57,7 @@ type Props = {
 export function FindingArticle({ finding: f, backLink, stamps, aside }: Props) {
   const [saving, setSaving] = useState(false);
   const title = f.title ?? f.url;
-  const source = f.feedTitle ?? host(f.url);
+  const source = findingSource(f);
   const when = f.publishedAt ?? f.discoveredAt;
   const article = f.content;
 

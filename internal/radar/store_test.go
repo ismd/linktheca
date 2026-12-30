@@ -14,6 +14,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testJudge is the judge whose answers count in these tests.
+const testJudge int16 = 100
+
 var seedUserCounter atomic.Uint64
 
 func seedUser(t *testing.T, pool *pgxpool.Pool) int64 {
@@ -34,57 +37,137 @@ func TestStore_CreateTopic(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
+	feedID := seedFeed(t, pool, "https://f.example/rss", "F")
+	seedSubscription(t, pool, userID, feedID)
+	findingID := seedFinding(t, pool, feedID, "https://f.example/1", "t1")
 
 	topic, err := store.CreateTopic(ctx, radar.CreateTopicParams{
-		UserID:         userID,
-		Name:           "AI",
-		Description:    "ML research and products",
-		MatchThreshold: 0.8,
+		UserID: userID, Name: "AI", Description: "ML research and products",
+		Except:   new("tutorials"),
+		Feedback: []radar.TopicFeedback{{FindingID: findingID, Verdict: radar.VerdictRelevant}},
 	})
 	require.NoError(t, err)
 	require.NotZero(t, topic.ID)
 	require.Equal(t, userID, topic.UserID)
 	require.Equal(t, "AI", topic.Name)
-	require.Equal(t, float32(0.8), topic.MatchThreshold)
+	require.Equal(t, "ML research and products", topic.Description)
+	require.Equal(t, "tutorials", *topic.Except)
+	require.Zero(t, topic.Strictness)
 	require.True(t, topic.IsActive)
-	require.False(t, topic.HasEmbedding)
-}
+	require.True(t, topic.Checking, "the stored articles are still to be read")
+	require.Equal(t, map[int64]string{findingID: radar.VerdictRelevant}, feedbackRows(t, pool, topic.ID))
 
-func TestStore_UpdateTopicEmbedding(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	topic, err := store.CreateTopic(ctx, radar.CreateTopicParams{
-		UserID: userID, Name: "x", Description: "y", MatchThreshold: 0.75,
+	// Another topic with the same words asks the same questions.
+	other, err := store.CreateTopic(ctx, radar.CreateTopicParams{
+		UserID: seedUser(t, pool), Name: "Mine", Description: "ML research and products",
 	})
 	require.NoError(t, err)
 
-	vec := make([]float32, 1024)
-	match := make([]float32, 1024)
-	for i := range vec {
-		vec[i] = 0.01
-		match[i] = -0.02
+	first, err := store.GetTopicState(ctx, topic.ID)
+	require.NoError(t, err)
+	second, err := store.GetTopicState(ctx, other.ID)
+	require.NoError(t, err)
+	require.Equal(t, first.QuestionID, second.QuestionID)
+	require.NotNil(t, first.ExceptID)
+	require.Nil(t, second.ExceptID)
+	require.ElementsMatch(t, []int64{first.QuestionID, *first.ExceptID}, first.NoVector)
+}
+
+func TestStore_UpdateTopic(t *testing.T) {
+	pool := testdb.New(t)
+	store := radar.NewStore(pool)
+	ctx := context.Background()
+	userID := seedUser(t, pool)
+
+	// A topic that has been checked and learned something.
+	checked := func(t *testing.T, except *string) int64 {
+		t.Helper()
+		topic, err := store.CreateTopic(ctx, radar.CreateTopicParams{
+			UserID: userID, Name: "orig", Description: "orig description", Except: except,
+		})
+		require.NoError(t, err)
+		_, err = pool.Exec(ctx,
+			`UPDATE radar_topics SET match_embedding = $2, checked_at = now() WHERE id = $1`, topic.ID, unitVec(1))
+		require.NoError(t, err)
+		return topic.ID
 	}
-	require.Equal(t, float32(0.75), topic.MatchCutoff, "a new topic is held to its threshold")
 
-	err = store.UpdateTopicEmbedding(ctx, topic.ID, pgvector.NewVector(vec),
-		radar.TopicModel{MatchVec: match, Offset: 0.03, Cutoff: 0.8})
-	require.NoError(t, err)
+	tests := []struct {
+		name        string
+		except      *string
+		patch       radar.UpdateTopicParams
+		want        radar.Topic
+		wantLearned bool
+	}{
+		{
+			name:        "a name changes nothing else",
+			patch:       radar.UpdateTopicParams{Name: new("renamed")},
+			want:        radar.Topic{Name: "renamed", Description: "orig description", IsActive: true},
+			wantLearned: true,
+		},
+		{
+			name:  "other words start the topic over",
+			patch: radar.UpdateTopicParams{Description: new("new description")},
+			want:  radar.Topic{Name: "orig", Description: "new description", IsActive: true, Checking: true},
+		},
+		{
+			name:        "the same words do not",
+			patch:       radar.UpdateTopicParams{Description: new("orig description")},
+			want:        radar.Topic{Name: "orig", Description: "orig description", IsActive: true},
+			wantLearned: true,
+		},
+		{
+			name:  "a new exception has articles read, but the topic stays what it is",
+			patch: radar.UpdateTopicParams{Except: new("beta releases")},
+			want: radar.Topic{Name: "orig", Description: "orig description", Except: new("beta releases"),
+				IsActive: true, Checking: true},
+			wantLearned: true,
+		},
+		{
+			name:        "an empty exception takes it away",
+			except:      new("beta releases"),
+			patch:       radar.UpdateTopicParams{Except: new("")},
+			want:        radar.Topic{Name: "orig", Description: "orig description", IsActive: true, Checking: true},
+			wantLearned: true,
+		},
+		{
+			name:        "a paused topic is not being checked",
+			patch:       radar.UpdateTopicParams{IsActive: new(false)},
+			want:        radar.Topic{Name: "orig", Description: "orig description"},
+			wantLearned: true,
+		},
+	}
 
-	var (
-		gotVec, gotMatch pgvector.Vector
-		offset, cutoff   float32
-	)
-	err = pool.QueryRow(ctx,
-		`SELECT embedding, match_embedding, match_offset, match_cutoff FROM radar_topics WHERE id=$1`,
-		topic.ID).Scan(&gotVec, &gotMatch, &offset, &cutoff)
-	require.NoError(t, err)
-	require.Equal(t, vec, gotVec.Slice())
-	require.Equal(t, match, gotMatch.Slice())
-	require.Equal(t, float32(0.03), offset)
-	require.Equal(t, float32(0.8), cutoff)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := checked(t, tt.except)
+
+			got, err := store.UpdateTopic(ctx, userID, id, tt.patch)
+			require.NoError(t, err)
+
+			tt.want.ID, tt.want.UserID = id, userID
+			tt.want.CreatedAt, tt.want.UpdatedAt = got.CreatedAt, got.UpdatedAt
+			require.Equal(t, tt.want, *got)
+
+			state, err := store.GetTopicState(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantLearned, state.Learned)
+		})
+	}
+
+	t.Run("a topic that goes on has articles to catch up with", func(t *testing.T) {
+		id := checked(t, nil)
+		_, err := store.UpdateTopic(ctx, userID, id, radar.UpdateTopicParams{IsActive: new(false)})
+		require.NoError(t, err)
+		got, err := store.UpdateTopic(ctx, userID, id, radar.UpdateTopicParams{IsActive: new(true)})
+		require.NoError(t, err)
+		require.True(t, got.Checking)
+	})
+
+	t.Run("someone else's topic", func(t *testing.T) {
+		_, err := store.UpdateTopic(ctx, seedUser(t, pool), checked(t, nil), radar.UpdateTopicParams{Name: new("hijack")})
+		require.ErrorIs(t, err, radar.ErrNotFound)
+	})
 }
 
 func TestStore_AddFeed(t *testing.T) {
@@ -177,50 +260,6 @@ func TestStore_UpsertFinding(t *testing.T) {
 	require.False(t, created2, "second upsert with same (feed_id, external_id) must not create")
 }
 
-func TestStore_UpdateFindingEmbedding_AndMatch(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	topic, err := store.CreateTopic(ctx, radar.CreateTopicParams{
-		UserID: userID, Name: "ai", Description: "artificial intelligence", MatchThreshold: 0.5,
-	})
-	require.NoError(t, err)
-
-	// Topic embedding.
-	vec := make([]float32, 1024)
-	vec[0] = 1.0
-	err = store.UpdateTopicEmbedding(ctx, topic.ID, pgvector.NewVector(vec), radar.TopicModel{MatchVec: vec, Cutoff: 0.5})
-	require.NoError(t, err)
-
-	feed, err := store.AddFeed(ctx, radar.AddFeedParams{URL: "https://f.example/x", Kind: "rss", FetchIntervalSeconds: 3600})
-	require.NoError(t, err)
-	_, err = store.Subscribe(ctx, userID, feed.ID)
-	require.NoError(t, err)
-
-	ext := "g1"
-	f, _, err := store.UpsertFinding(ctx, radar.FindingUpsert{
-		FeedID: feed.ID, ExternalID: &ext, URL: "https://p.example/1",
-	})
-	require.NoError(t, err)
-
-	// Match vectors identical unit vectors → score 1.
-	err = store.UpdateFindingEmbedding(ctx, f.ID, pgvector.NewVector(vec), pgvector.NewVector(vec))
-	require.NoError(t, err)
-
-	n, err := store.MatchFindingToTopics(ctx, f.ID)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), n, "exactly one topic should match")
-
-	var sim float32
-	err = pool.QueryRow(ctx,
-		`SELECT similarity FROM radar_topic_matches WHERE topic_id=$1 AND finding_id=$2`,
-		topic.ID, f.ID).Scan(&sim)
-	require.NoError(t, err)
-	require.InDelta(t, 1.0, sim, 0.001)
-}
-
 // unitVec is the 1024-dim vector of the given components, the rest zero.
 func unitVec(head ...float32) pgvector.Vector {
 	v := make([]float32, 1024)
@@ -228,173 +267,17 @@ func unitVec(head ...float32) pgvector.Vector {
 	return pgvector.NewVector(v)
 }
 
-// Matching compares the match vectors with the threshold; the plain
-// embeddings take no part.
-func TestStore_MatchFindingToTopics_scoresMatchVectors(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	feedID := seedFeed(t, pool, "https://f.example/score", "F")
-	seedSubscription(t, pool, userID, feedID)
-
-	topic, err := store.CreateTopic(ctx, radar.CreateTopicParams{
-		UserID: userID, Name: "t", Description: "topic", MatchThreshold: 0.3,
-	})
-	require.NoError(t, err)
-	require.NoError(t, store.UpdateTopicEmbedding(ctx, topic.ID, unitVec(1), radar.TopicModel{MatchVec: unitVec(0, 1).Slice(), Cutoff: 0.3}))
-
-	// Same embedding as the topic, but a match vector the topic's is
-	// orthogonal to: score 0.
-	sameText := seedFinding(t, pool, feedID, "https://x.example/same", "same text")
-	require.NoError(t, store.UpdateFindingEmbedding(ctx, sameText, unitVec(1), unitVec(1)))
-
-	// Unrelated embedding, but a match vector scoring 0.4 against the topic's.
-	scored := seedFinding(t, pool, feedID, "https://x.example/scored", "scored")
-	require.NoError(t, store.UpdateFindingEmbedding(ctx, scored, unitVec(0, 0, 1), unitVec(0, 0.4)))
-
-	// Below the threshold: 0.2.
-	below := seedFinding(t, pool, feedID, "https://x.example/below", "below")
-	require.NoError(t, store.UpdateFindingEmbedding(ctx, below, unitVec(1), unitVec(0, 0.2)))
-
-	for _, f := range []int64{sameText, scored, below} {
-		_, err := store.MatchFindingToTopics(ctx, f)
-		require.NoError(t, err)
-	}
-
-	var ids []int64
-	var scores []float32
-	rows, err := pool.Query(ctx,
-		`SELECT finding_id, similarity FROM radar_topic_matches WHERE topic_id = $1`, topic.ID)
-	require.NoError(t, err)
-	for rows.Next() {
-		var id int64
-		var sc float32
-		require.NoError(t, rows.Scan(&id, &sc))
-		ids, scores = append(ids, id), append(scores, sc)
-	}
-	require.NoError(t, rows.Err())
-
-	require.Equal(t, []int64{scored}, ids)
-	require.InDelta(t, 0.4, scores[0], 0.001, "the match records its score")
-}
-
-// A topic or finding without a match vector yet takes no part in matching.
-func TestStore_MatchFindingToTopics_skipsRowsWithoutMatchVectors(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	feedID := seedFeed(t, pool, "https://f.example/nomatch", "F")
-	seedSubscription(t, pool, userID, feedID)
-
-	topicID := seedTopic(t, pool, userID, "t", "topic", 0.1, true)
-	_, err := pool.Exec(ctx, `UPDATE radar_topics SET embedding = $1 WHERE id = $2`, unitVec(1), topicID)
-	require.NoError(t, err)
-
-	f := seedFinding(t, pool, feedID, "https://x.example/f", "f")
-	seedFindingEmbedding(t, pool, f, 0)
-
-	n, err := store.MatchFindingToTopics(ctx, f)
-	require.NoError(t, err)
-	require.Zero(t, n, "the topic has no match vector")
-
-	_, err = pool.Exec(ctx, `UPDATE radar_topics SET match_embedding = embedding WHERE id = $1`, topicID)
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `UPDATE radar_findings SET match_embedding = NULL WHERE id = $1`, f)
-	require.NoError(t, err)
-
-	n, err = store.MatchFindingToTopics(ctx, f)
-	require.NoError(t, err)
-	require.Zero(t, n, "the finding has no match vector")
-}
-
-func TestStore_FillTopicMatchEmbeddings(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	pending := seedTopic(t, pool, userID, "pending", "embedded before match vectors", 0.18, true)
-	done := seedTopic(t, pool, userID, "done", "already has one", 0.18, true)
-	bare := seedTopic(t, pool, userID, "bare", "not embedded at all", 0.18, true)
-
-	_, err := pool.Exec(ctx, `UPDATE radar_topics SET embedding = $1 WHERE id = $2`, unitVec(1, 0.5), pending)
-	require.NoError(t, err)
-	require.NoError(t, store.UpdateTopicEmbedding(ctx, done, unitVec(1), radar.TopicModel{MatchVec: unitVec(9).Slice(), Cutoff: 0.18}))
-
-	n, err := store.FillTopicMatchEmbeddings(ctx, unitVec(0.25, 0.5))
-	require.NoError(t, err)
-	require.Equal(t, int64(1), n)
-
-	match := func(id int64) *pgvector.Vector {
-		var v *pgvector.Vector
-		require.NoError(t, pool.QueryRow(ctx,
-			`SELECT match_embedding FROM radar_topics WHERE id = $1`, id).Scan(&v))
-		return v
-	}
-	require.Equal(t, unitVec(0.75, 0).Slice(), match(pending).Slice(), "embedding minus centroid")
-	require.Equal(t, unitVec(9).Slice(), match(done).Slice(), "an existing match vector is kept")
-	require.Nil(t, match(bare))
-}
-
-func TestStore_FindingMatchVectorBackfill(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	feedID := seedFeed(t, pool, "https://f.example/backfill", "F")
-	older := seedFinding(t, pool, feedID, "https://x.example/older", "Older")
-	newer := seedFinding(t, pool, feedID, "https://x.example/newer", "Newer")
-	complete := seedFinding(t, pool, feedID, "https://x.example/complete", "Complete")
-	seedFinding(t, pool, feedID, "https://x.example/raw", "Not embedded")
-
-	_, err := pool.Exec(ctx, `
-		UPDATE radar_findings SET embedding = $1,
-		       discovered_at = now() - make_interval(hours => CASE WHEN id = $2 THEN 2 ELSE 1 END)
-		WHERE id IN ($2, $3)`, unitVec(1), older, newer)
-	require.NoError(t, err)
-	seedFindingEmbedding(t, pool, complete, 0)
-
-	ids, err := store.ListFindingsWithoutMatchEmbedding(ctx, 10)
-	require.NoError(t, err)
-	require.Equal(t, []int64{newer, older}, ids, "embedded findings without one, newest first")
-
-	ids, err = store.ListFindingsWithoutMatchEmbedding(ctx, 1)
-	require.NoError(t, err)
-	require.Equal(t, []int64{newer}, ids)
-
-	f, err := store.GetFindingForTitleEmbed(ctx, newer)
-	require.NoError(t, err)
-	require.Equal(t, "Newer", *f.Title)
-	require.Equal(t, unitVec(1).Slice(), f.Embedding.Slice())
-	require.False(t, f.HasMatchEmbedding)
-
-	require.NoError(t, store.FillFindingMatchEmbedding(ctx, newer, unitVec(0.5, 0.5)))
-	require.NoError(t, store.FillFindingMatchEmbedding(ctx, newer, unitVec(7)))
-
-	f, err = store.GetFindingForTitleEmbed(ctx, newer)
-	require.NoError(t, err)
-	require.True(t, f.HasMatchEmbedding)
-
-	var got pgvector.Vector
-	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT match_embedding FROM radar_findings WHERE id = $1`, newer).Scan(&got))
-	require.Equal(t, unitVec(0.5, 0.5).Slice(), got.Slice(), "a filled match vector is not overwritten")
-
-	_, err = store.GetFindingForTitleEmbed(ctx, 99999)
-	require.ErrorIs(t, err, radar.ErrNotFound)
-}
-
-func seedTopic(t *testing.T, pool *pgxpool.Pool, userID int64, name, desc string, threshold float32, active bool) int64 {
+func seedTopic(t *testing.T, pool *pgxpool.Pool, userID int64, name, desc string) int64 {
 	t.Helper()
 	var id int64
-	err := pool.QueryRow(context.Background(),
-		`INSERT INTO radar_topics (user_id, name, description, match_threshold, match_cutoff, is_active)
-		 VALUES ($1, $2, $3, $4, $4, $5) RETURNING id`,
-		userID, name, desc, threshold, active).Scan(&id)
+	err := pool.QueryRow(context.Background(), `
+		WITH q AS (
+			INSERT INTO radar_questions (about) VALUES ($3)
+			ON CONFLICT (md5(about)) DO UPDATE SET asked_at = now()
+			RETURNING id)
+		INSERT INTO radar_topics (user_id, name, description, question_id)
+		SELECT $1, $2, $3, q.id FROM q RETURNING id`,
+		userID, name, desc).Scan(&id)
 	require.NoError(t, err)
 	return id
 }
@@ -419,13 +302,18 @@ func seedFinding(t *testing.T, pool *pgxpool.Pool, feedID int64, url, title stri
 	return id
 }
 
-func seedMatch(t *testing.T, pool *pgxpool.Pool, topicID, findingID int64, state string, similarity float32) int64 {
+func seedMatch(t *testing.T, pool *pgxpool.Pool, topicID, findingID int64, state string) int64 {
+	t.Helper()
+	return seedStanding(t, pool, topicID, findingID, radar.StandingMatch, state)
+}
+
+func seedStanding(t *testing.T, pool *pgxpool.Pool, topicID, findingID int64, standing, state string) int64 {
 	t.Helper()
 	var id int64
 	err := pool.QueryRow(context.Background(),
-		`INSERT INTO radar_topic_matches (topic_id, finding_id, similarity, state)
+		`INSERT INTO radar_topic_matches (topic_id, finding_id, standing, state)
 		 VALUES ($1, $2, $3, $4) RETURNING id`,
-		topicID, findingID, similarity, state).Scan(&id)
+		topicID, findingID, standing, state).Scan(&id)
 	require.NoError(t, err)
 	return id
 }
@@ -456,8 +344,8 @@ func TestStore_ListTopicsWithStats_aggregates(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicA := seedTopic(t, pool, userID, "A", "desc-a", 0.55, true)
-	topicB := seedTopic(t, pool, userID, "B", "desc-b", 0.6, true)
+	topicA := seedTopic(t, pool, userID, "A", "desc-a")
+	topicB := seedTopic(t, pool, userID, "B", "desc-b")
 
 	feed1 := seedFeed(t, pool, "https://f1.example/rss", "Feed1")
 	feed2 := seedFeed(t, pool, "https://f2.example/rss", "Feed2")
@@ -466,10 +354,16 @@ func TestStore_ListTopicsWithStats_aggregates(t *testing.T) {
 	f2a := seedFinding(t, pool, feed2, "https://x.example/3", "t3")
 
 	// topicA: 2 new + 1 seen across 2 feeds
-	seedMatch(t, pool, topicA, f1a, "new", 0.7)
-	seedMatch(t, pool, topicA, f1b, "new", 0.71)
-	seedMatch(t, pool, topicA, f2a, "seen", 0.65)
+	seedMatch(t, pool, topicA, f1a, "new")
+	seedMatch(t, pool, topicA, f1b, "new")
+	seedMatch(t, pool, topicA, f2a, "seen")
 	// topicB: no matches
+
+	// What may belong to topicA is counted apart, what is hidden not at all.
+	maybe := seedFinding(t, pool, feed2, "https://x.example/4", "t4")
+	hidden := seedFinding(t, pool, feed2, "https://x.example/5", "t5")
+	seedStanding(t, pool, topicA, maybe, radar.StandingMaybe, "new")
+	seedStanding(t, pool, topicA, hidden, radar.StandingHidden, "new")
 
 	items, err := store.ListTopicsWithStats(ctx, userID)
 	require.NoError(t, err)
@@ -484,6 +378,7 @@ func TestStore_ListTopicsWithStats_aggregates(t *testing.T) {
 	require.Equal(t, 2, a.Stats.NewCount)
 	require.Equal(t, 3, a.Stats.TotalCount)
 	require.Equal(t, 2, a.Stats.SourceCount)
+	require.Equal(t, 1, a.Stats.MaybeCount)
 	require.NotNil(t, a.Stats.LastMatchAt)
 
 	b := byID[topicB]
@@ -500,7 +395,7 @@ func TestStore_ListTopicsWithStats_isolation(t *testing.T) {
 
 	userA := seedUser(t, pool)
 	userB := seedUser(t, pool)
-	seedTopic(t, pool, userB, "OtherB", "other-desc", 0.55, true)
+	seedTopic(t, pool, userB, "OtherB", "other-desc")
 
 	items, err := store.ListTopicsWithStats(ctx, userA)
 	require.NoError(t, err)
@@ -514,64 +409,9 @@ func TestStore_GetTopicWithStats_notFound(t *testing.T) {
 
 	userA := seedUser(t, pool)
 	userB := seedUser(t, pool)
-	otherTopic := seedTopic(t, pool, userB, "OtherB", "other-desc", 0.55, true)
+	otherTopic := seedTopic(t, pool, userB, "OtherB", "other-desc")
 
 	_, err := store.GetTopicWithStats(ctx, userA, otherTopic)
-	require.ErrorIs(t, err, radar.ErrNotFound)
-}
-
-func TestStore_UpdateTopic_partial(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "orig", "orig description", 0.55, true)
-
-	newName := "renamed"
-	updated, err := store.UpdateTopic(ctx, userID, topicID, radar.UpdateTopicParams{
-		Name: &newName,
-	})
-	require.NoError(t, err)
-	require.Equal(t, "renamed", updated.Name)
-	require.Equal(t, "orig description", updated.Description) // unchanged
-	require.Equal(t, float32(0.55), updated.MatchThreshold)
-	require.True(t, updated.IsActive)
-}
-
-func TestStore_UpdateTopic_allFields(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "orig", "orig description", 0.55, true)
-
-	name := "new-name"
-	desc := "new description"
-	threshold := float32(0.7)
-	active := false
-	updated, err := store.UpdateTopic(ctx, userID, topicID, radar.UpdateTopicParams{
-		Name: &name, Description: &desc, MatchThreshold: &threshold, IsActive: &active,
-	})
-	require.NoError(t, err)
-	require.Equal(t, name, updated.Name)
-	require.Equal(t, desc, updated.Description)
-	require.Equal(t, threshold, updated.MatchThreshold)
-	require.False(t, updated.IsActive)
-}
-
-func TestStore_UpdateTopic_otherUser(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userA := seedUser(t, pool)
-	userB := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userB, "B's topic", "B's description", 0.55, true)
-
-	name := "stolen"
-	_, err := store.UpdateTopic(ctx, userA, topicID, radar.UpdateTopicParams{Name: &name})
 	require.ErrorIs(t, err, radar.ErrNotFound)
 }
 
@@ -581,10 +421,10 @@ func TestStore_DeleteTopic_cascades(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "doomed", "to be deleted", 0.55, true)
+	topicID := seedTopic(t, pool, userID, "doomed", "to be deleted")
 	feedID := seedFeed(t, pool, "https://x.example/rss", "X")
 	findingID := seedFinding(t, pool, feedID, "https://x.example/a", "a")
-	matchID := seedMatch(t, pool, topicID, findingID, "new", 0.7)
+	matchID := seedMatch(t, pool, topicID, findingID, "new")
 
 	require.NoError(t, store.DeleteTopic(ctx, userID, topicID))
 
@@ -603,7 +443,7 @@ func TestStore_DeleteTopic_otherUser(t *testing.T) {
 
 	userA := seedUser(t, pool)
 	userB := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userB, "B's", "B's desc", 0.55, true)
+	topicID := seedTopic(t, pool, userB, "B's", "B's desc")
 
 	err := store.DeleteTopic(ctx, userA, topicID)
 	require.ErrorIs(t, err, radar.ErrNotFound)
@@ -615,41 +455,41 @@ func TestStore_ListMatches_filters(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicA := seedTopic(t, pool, userID, "A", "desc-a", 0.55, true)
-	topicB := seedTopic(t, pool, userID, "B", "desc-b", 0.55, true)
+	topicA := seedTopic(t, pool, userID, "A", "desc-a")
+	topicB := seedTopic(t, pool, userID, "B", "desc-b")
 	feedID := seedFeed(t, pool, "https://x.example/rss", "X-feed")
 	f1 := seedFinding(t, pool, feedID, "https://x.example/1", "title-1")
 	f2 := seedFinding(t, pool, feedID, "https://x.example/2", "title-2")
 	f3 := seedFinding(t, pool, feedID, "https://x.example/3", "title-3")
-	seedMatch(t, pool, topicA, f1, "new", 0.7)
-	seedMatch(t, pool, topicA, f2, "seen", 0.71)
-	seedMatch(t, pool, topicB, f3, "new", 0.72)
+	seedMatch(t, pool, topicA, f1, "new")
+	seedMatch(t, pool, topicA, f2, "seen")
+	seedMatch(t, pool, topicB, f3, "new")
 
 	// No filters → all 3
-	items, total, err := store.ListMatches(ctx, userID, radar.ListMatchesParams{Limit: 50})
+	items, total, err := store.ListMatches(ctx, userID, testJudge, radar.ListMatchesParams{Standing: radar.StandingMatch, Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, items, 3)
 	require.Equal(t, 3, total)
 
 	// Filter by topic A → 2
-	items, total, err = store.ListMatches(ctx, userID,
-		radar.ListMatchesParams{TopicID: &topicA, Limit: 50})
+	items, total, err = store.ListMatches(ctx, userID, testJudge,
+		radar.ListMatchesParams{Standing: radar.StandingMatch, TopicID: &topicA, Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	require.Equal(t, 2, total)
 
 	// Filter by state=new → 2 (topicA-f1 + topicB-f3)
 	stateNew := "new"
-	items, total, err = store.ListMatches(ctx, userID,
-		radar.ListMatchesParams{State: &stateNew, Limit: 50})
+	items, total, err = store.ListMatches(ctx, userID, testJudge,
+		radar.ListMatchesParams{Standing: radar.StandingMatch, State: &stateNew, Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	require.Equal(t, 2, total)
 
 	// Combined: topic A + state=seen → 1
 	stateSeen := "seen"
-	items, total, err = store.ListMatches(ctx, userID,
-		radar.ListMatchesParams{TopicID: &topicA, State: &stateSeen, Limit: 50})
+	items, total, err = store.ListMatches(ctx, userID, testJudge,
+		radar.ListMatchesParams{Standing: radar.StandingMatch, TopicID: &topicA, State: &stateSeen, Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	require.Equal(t, 1, total)
@@ -661,12 +501,12 @@ func TestStore_ListMatches_denormalization(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "Local-first", "local-first software", 0.55, true)
+	topicID := seedTopic(t, pool, userID, "Local-first", "local-first software")
 	feedID := seedFeed(t, pool, "https://hn.example/rss", "Hacker News")
 	findingID := seedFinding(t, pool, feedID, "https://hn.example/a", "article-title")
-	seedMatch(t, pool, topicID, findingID, "new", 0.73)
+	seedMatch(t, pool, topicID, findingID, "new")
 
-	items, _, err := store.ListMatches(ctx, userID, radar.ListMatchesParams{Limit: 50})
+	items, _, err := store.ListMatches(ctx, userID, testJudge, radar.ListMatchesParams{Standing: radar.StandingMatch, Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	m := items[0]
@@ -686,20 +526,20 @@ func TestStore_ListMatches_isolation(t *testing.T) {
 
 	userA := seedUser(t, pool)
 	userB := seedUser(t, pool)
-	topicB := seedTopic(t, pool, userB, "B's topic", "B's desc", 0.55, true)
+	topicB := seedTopic(t, pool, userB, "B's topic", "B's desc")
 	feedID := seedFeed(t, pool, "https://x.example/rss", "X")
 	findingID := seedFinding(t, pool, feedID, "https://x.example/a", "a")
-	seedMatch(t, pool, topicB, findingID, "new", 0.7)
+	seedMatch(t, pool, topicB, findingID, "new")
 
 	// userA sees nothing globally
-	items, total, err := store.ListMatches(ctx, userA, radar.ListMatchesParams{Limit: 50})
+	items, total, err := store.ListMatches(ctx, userA, testJudge, radar.ListMatchesParams{Standing: radar.StandingMatch, Limit: 50})
 	require.NoError(t, err)
 	require.Empty(t, items)
 	require.Equal(t, 0, total)
 
 	// userA cannot peek into B's topic by passing topic_id
-	items, total, err = store.ListMatches(ctx, userA,
-		radar.ListMatchesParams{TopicID: &topicB, Limit: 50})
+	items, total, err = store.ListMatches(ctx, userA, testJudge,
+		radar.ListMatchesParams{Standing: radar.StandingMatch, TopicID: &topicB, Limit: 50})
 	require.NoError(t, err)
 	require.Empty(t, items)
 	require.Equal(t, 0, total)
@@ -711,23 +551,23 @@ func TestStore_ListMatches_pagination(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "T", "desc-t", 0.55, true)
+	topicID := seedTopic(t, pool, userID, "T", "desc-t")
 	feedID := seedFeed(t, pool, "https://x.example/rss", "X")
 	for i := 0; i < 5; i++ {
 		fid := seedFinding(t, pool, feedID,
 			fmt.Sprintf("https://x.example/a%d", i),
 			fmt.Sprintf("title-%d", i))
-		seedMatch(t, pool, topicID, fid, "new", 0.7)
+		seedMatch(t, pool, topicID, fid, "new")
 	}
 
-	items, total, err := store.ListMatches(ctx, userID,
-		radar.ListMatchesParams{Limit: 2, Offset: 0})
+	items, total, err := store.ListMatches(ctx, userID, testJudge,
+		radar.ListMatchesParams{Standing: radar.StandingMatch, Limit: 2, Offset: 0})
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	require.Equal(t, 5, total)
 
-	items, _, err = store.ListMatches(ctx, userID,
-		radar.ListMatchesParams{Limit: 2, Offset: 4})
+	items, _, err = store.ListMatches(ctx, userID, testJudge,
+		radar.ListMatchesParams{Standing: radar.StandingMatch, Limit: 2, Offset: 4})
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 }
@@ -739,10 +579,10 @@ func TestStore_UpdateMatchState_ownership(t *testing.T) {
 
 	userA := seedUser(t, pool)
 	userB := seedUser(t, pool)
-	topicB := seedTopic(t, pool, userB, "B", "B's desc", 0.55, true)
+	topicB := seedTopic(t, pool, userB, "B", "B's desc")
 	feedID := seedFeed(t, pool, "https://x.example/rss", "X")
 	findingID := seedFinding(t, pool, feedID, "https://x.example/a", "a")
-	matchID := seedMatch(t, pool, topicB, findingID, "new", 0.7)
+	matchID := seedMatch(t, pool, topicB, findingID, "new")
 
 	err := store.UpdateMatchState(ctx, userA, matchID, "seen")
 	require.ErrorIs(t, err, radar.ErrNotFound)
@@ -758,10 +598,10 @@ func TestStore_UpdateMatchState_idempotent(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "T", "desc", 0.55, true)
+	topicID := seedTopic(t, pool, userID, "T", "desc")
 	feedID := seedFeed(t, pool, "https://x.example/rss", "X")
 	findingID := seedFinding(t, pool, feedID, "https://x.example/a", "a")
-	matchID := seedMatch(t, pool, topicID, findingID, "seen", 0.7)
+	matchID := seedMatch(t, pool, topicID, findingID, "seen")
 
 	require.NoError(t, store.UpdateMatchState(ctx, userID, matchID, "seen"))
 	require.NoError(t, store.UpdateMatchState(ctx, userID, matchID, "seen"))
@@ -834,17 +674,18 @@ func TestStore_GetMatch_ok(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "A", "desc", 0.55, true)
+	topicID := seedTopic(t, pool, userID, "A", "desc")
 	feedID := seedFeed(t, pool, "https://f.example/rss", "F1")
 	findingID := seedFinding(t, pool, feedID, "https://x.example/1", "t1")
-	matchID := seedMatch(t, pool, topicID, findingID, "new", 0.7)
+	matchID := seedMatch(t, pool, topicID, findingID, "new")
 
-	mv, err := store.GetMatch(ctx, userID, matchID)
+	mv, err := store.GetMatch(ctx, userID, testJudge, matchID)
 	require.NoError(t, err)
 	require.Equal(t, matchID, mv.ID)
 	require.Equal(t, topicID, mv.TopicID)
 	require.Equal(t, "A", mv.TopicName)
-	require.Equal(t, float32(0.7), mv.Similarity)
+	require.Equal(t, radar.StandingMatch, mv.Standing)
+	require.Nil(t, mv.Confidence, "nobody has read the article yet")
 	require.Equal(t, "new", mv.State)
 	require.Equal(t, findingID, mv.Finding.ID)
 	require.Equal(t, "https://x.example/1", mv.Finding.URL)
@@ -858,12 +699,12 @@ func TestStore_GetMatch_withContent(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "A", "desc", 0.55, true)
+	topicID := seedTopic(t, pool, userID, "A", "desc")
 	feedID := seedFeed(t, pool, "https://f.example/rss", "F1")
 	findingID := seedFinding(t, pool, feedID, "https://x.example/1", "t1")
-	matchID := seedMatch(t, pool, topicID, findingID, "new", 0.7)
+	matchID := seedMatch(t, pool, topicID, findingID, "new")
 
-	mv, err := store.GetMatch(ctx, userID, matchID)
+	mv, err := store.GetMatch(ctx, userID, testJudge, matchID)
 	require.NoError(t, err)
 	require.Nil(t, mv.Finding.Content, "no page downloaded")
 
@@ -875,7 +716,7 @@ func TestStore_GetMatch_withContent(t *testing.T) {
 		UPDATE radar_findings SET content_id = (SELECT id FROM ac) WHERE id = $1`, findingID)
 	require.NoError(t, err)
 
-	mv, err = store.GetMatch(ctx, userID, matchID)
+	mv, err = store.GetMatch(ctx, userID, testJudge, matchID)
 	require.NoError(t, err)
 	require.NotNil(t, mv.Finding.Content)
 	require.Equal(t, "<p>Body</p>", *mv.Finding.Content.HTML)
@@ -894,7 +735,7 @@ func TestStore_SummaryFallsBackToPageExcerpt(t *testing.T) {
 	ctx := context.Background()
 
 	userID := seedUser(t, pool)
-	topicID := seedTopic(t, pool, userID, "A", "desc", 0.55, true)
+	topicID := seedTopic(t, pool, userID, "A", "desc")
 	feedID := seedFeed(t, pool, "https://f.example/rss", "F1")
 	seedSubscription(t, pool, userID, feedID)
 
@@ -911,12 +752,12 @@ func TestStore_SummaryFallsBackToPageExcerpt(t *testing.T) {
 			UPDATE radar_findings SET content_id = (SELECT id FROM ac) WHERE id = $1`, f)
 		require.NoError(t, err)
 		seedFindingEmbedding(t, pool, f, 0)
-		seedMatch(t, pool, topicID, f, "new", 0.7)
+		seedMatch(t, pool, topicID, f, "new")
 	}
 
 	want := map[int64]string{bare: "Page excerpt", withSummary: "Feed summary"}
 
-	items, _, err := store.ListMatches(ctx, userID, radar.ListMatchesParams{Limit: 10})
+	items, _, err := store.ListMatches(ctx, userID, testJudge, radar.ListMatchesParams{Standing: radar.StandingMatch, Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, items, 2)
 	for _, m := range items {
@@ -924,9 +765,7 @@ func TestStore_SummaryFallsBackToPageExcerpt(t *testing.T) {
 		require.Nil(t, m.Finding.Content, "lists do not carry the article")
 	}
 
-	vec := make([]float32, 1024)
-	vec[0] = 1
-	preview, err := store.PreviewFindings(ctx, userID, radar.TopicModel{MatchVec: vec}, nil, 10)
+	preview, _, err := store.DraftRows(ctx, radar.Draft{UserID: userID}, unitVec(1).Slice(), 0, testReach(), 10)
 	require.NoError(t, err)
 	require.Len(t, preview, 2)
 	for _, p := range preview {
@@ -941,7 +780,7 @@ func TestStore_GetMatch_notFound(t *testing.T) {
 
 	userID := seedUser(t, pool)
 
-	_, err := store.GetMatch(ctx, userID, 99999)
+	_, err := store.GetMatch(ctx, userID, testJudge, 99999)
 	require.ErrorIs(t, err, radar.ErrNotFound)
 }
 
@@ -952,12 +791,12 @@ func TestStore_GetMatch_otherUser(t *testing.T) {
 
 	userA := seedUser(t, pool)
 	userB := seedUser(t, pool)
-	topicB := seedTopic(t, pool, userB, "B", "desc-b", 0.55, true)
+	topicB := seedTopic(t, pool, userB, "B", "desc-b")
 	feedID := seedFeed(t, pool, "https://f.example/rss2", "F2")
 	findingID := seedFinding(t, pool, feedID, "https://x.example/2", "t2")
-	matchID := seedMatch(t, pool, topicB, findingID, "new", 0.7)
+	matchID := seedMatch(t, pool, topicB, findingID, "new")
 
-	_, err := store.GetMatch(ctx, userA, matchID)
+	_, err := store.GetMatch(ctx, userA, testJudge, matchID)
 	require.ErrorIs(t, err, radar.ErrNotFound)
 }
 
@@ -1023,95 +862,9 @@ func seedFindingEmbedding(t *testing.T, pool *pgxpool.Pool, findingID int64, axi
 	vec := make([]float32, 1024)
 	vec[axis] = 1
 	_, err := pool.Exec(context.Background(),
-		`UPDATE radar_findings SET embedding = $1, match_embedding = $1 WHERE id = $2`,
+		`UPDATE radar_findings SET embedding = $1 WHERE id = $2`,
 		pgvector.NewVector(vec), findingID)
 	require.NoError(t, err)
-}
-
-func TestStore_PreviewFindings_ranksSubscribedFindings(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	subscribed := seedFeed(t, pool, "https://f.example/sub", "Subscribed Feed")
-	other := seedFeed(t, pool, "https://f.example/other", "Other Feed")
-	seedSubscription(t, pool, userID, subscribed)
-
-	hit := seedFinding(t, pool, subscribed, "https://p.example/hit", "Hit")
-	miss := seedFinding(t, pool, subscribed, "https://p.example/miss", "Miss")
-	unsubscribed := seedFinding(t, pool, other, "https://p.example/nope", "Unsubscribed")
-	unembedded := seedFinding(t, pool, subscribed, "https://p.example/raw", "No embedding")
-	pre018 := seedFinding(t, pool, subscribed, "https://p.example/pre", "No match vector yet")
-
-	seedFindingEmbedding(t, pool, hit, 0)
-	seedFindingEmbedding(t, pool, miss, 1)
-	seedFindingEmbedding(t, pool, unsubscribed, 0)
-	_, err := pool.Exec(ctx, `UPDATE radar_findings SET embedding = $1 WHERE id = $2`, unitVec(1), pre018)
-	require.NoError(t, err)
-
-	probe := make([]float32, 1024)
-	probe[0] = 1
-
-	items, err := store.PreviewFindings(ctx, userID, radar.TopicModel{MatchVec: probe}, nil, 5)
-	require.NoError(t, err)
-	require.Len(t, items, 2, "unsubscribed findings and those without a match vector must not appear")
-
-	require.Equal(t, hit, items[0].Finding.ID)
-	require.InDelta(t, 1.0, items[0].Similarity, 0.001)
-	require.Equal(t, miss, items[1].Finding.ID)
-	require.InDelta(t, 0.0, items[1].Similarity, 0.001)
-
-	require.NotNil(t, items[0].Finding.FeedTitle)
-	require.Equal(t, "Subscribed Feed", *items[0].Finding.FeedTitle)
-	require.NotNil(t, items[0].Finding.Title)
-	require.Equal(t, "Hit", *items[0].Finding.Title)
-
-	for _, it := range items {
-		require.NotEqual(t, unsubscribed, it.Finding.ID)
-		require.NotEqual(t, unembedded, it.Finding.ID)
-		require.NotEqual(t, pre018, it.Finding.ID)
-	}
-}
-
-func TestStore_PreviewFindings_respectsLimit(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	feed := seedFeed(t, pool, "https://f.example/lim", "Feed")
-	seedSubscription(t, pool, userID, feed)
-
-	for i := 0; i < 4; i++ {
-		id := seedFinding(t, pool, feed, fmt.Sprintf("https://p.example/%d", i), "T")
-		seedFindingEmbedding(t, pool, id, i)
-	}
-
-	probe := make([]float32, 1024)
-	probe[0] = 1
-
-	items, err := store.PreviewFindings(ctx, userID, radar.TopicModel{MatchVec: probe}, nil, 2)
-	require.NoError(t, err)
-	require.Len(t, items, 2)
-}
-
-func TestStore_PreviewFindings_emptyForUserWithoutSubscriptions(t *testing.T) {
-	pool := testdb.New(t)
-	store := radar.NewStore(pool)
-	ctx := context.Background()
-
-	userID := seedUser(t, pool)
-	feed := seedFeed(t, pool, "https://f.example/none", "Feed")
-	id := seedFinding(t, pool, feed, "https://p.example/none", "T")
-	seedFindingEmbedding(t, pool, id, 0)
-
-	probe := make([]float32, 1024)
-	probe[0] = 1
-
-	items, err := store.PreviewFindings(ctx, userID, radar.TopicModel{MatchVec: probe}, nil, 5)
-	require.NoError(t, err)
-	require.Empty(t, items)
 }
 
 func TestStore_ListFeeds_SubscribedAndCounts(t *testing.T) {
@@ -1247,7 +1000,7 @@ func TestStore_SeedSubscriptions_ActiveOnlyAndIdempotent(t *testing.T) {
 	require.Equal(t, 0, again, "second seeding inserts nothing")
 }
 
-func TestStore_MarkFeedFetched_TitleFillsOnlyWhenEmpty(t *testing.T) {
+func TestStore_FillFeedTitle(t *testing.T) {
 	pool := testdb.New(t)
 	store := radar.NewStore(pool)
 	ctx := context.Background()
@@ -1258,23 +1011,24 @@ func TestStore_MarkFeedFetched_TitleFillsOnlyWhenEmpty(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	auto := "Auto Title"
-	require.NoError(t, store.MarkFeedFetched(ctx, feed.ID, nil, nil, &auto))
+	title := func() *string {
+		t.Helper()
+		items, _, err := store.ListFeeds(ctx, 0, radar.ListFeedsParams{Limit: 100})
+		require.NoError(t, err)
+		return findFeed(t, items, feed.ID).Title
+	}
 
-	items, _, err := store.ListFeeds(ctx, 0, radar.ListFeedsParams{Limit: 100})
-	require.NoError(t, err)
-	require.Equal(t, "Auto Title", *findFeed(t, items, feed.ID).Title)
+	require.NoError(t, store.FillFeedTitle(ctx, feed.ID, "  "))
+	require.Nil(t, title(), "a channel without a name leaves the feed without one")
+
+	require.NoError(t, store.FillFeedTitle(ctx, feed.ID, "Auto Title"))
+	require.Equal(t, "Auto Title", *title())
 
 	manual := "Manual Title"
 	_, err = store.UpdateFeed(ctx, feed.ID, nil, radar.UpdateFeedParams{Title: &manual})
 	require.NoError(t, err)
-
-	other := "Auto Again"
-	require.NoError(t, store.MarkFeedFetched(ctx, feed.ID, nil, nil, &other))
-
-	items, _, err = store.ListFeeds(ctx, 0, radar.ListFeedsParams{Limit: 100})
-	require.NoError(t, err)
-	require.Equal(t, "Manual Title", *findFeed(t, items, feed.ID).Title)
+	require.NoError(t, store.FillFeedTitle(ctx, feed.ID, "Auto Again"))
+	require.Equal(t, "Manual Title", *title())
 }
 
 func findFeed(t *testing.T, items []radar.FeedListItem, id int64) radar.FeedListItem {
@@ -1565,7 +1319,7 @@ func TestStore_PruneFindingContent(t *testing.T) {
 
 	userID := seedUser(t, pool)
 	feedID := seedFeed(t, pool, "https://f.example/rss", "F")
-	topicID := seedTopic(t, pool, userID, "T", "d", 0.5, true)
+	topicID := seedTopic(t, pool, userID, "T", "d")
 
 	const day = 24 * time.Hour
 	finding := func(path string) int64 {
@@ -1576,8 +1330,13 @@ func TestStore_PruneFindingContent(t *testing.T) {
 	seedFindingEmbedding(t, pool, unmatched, 0)
 	prunable := seedPage(t, pool, "https://a.example/unmatched", 30*day, unmatched)
 
+	// A topic that shows an article no more does not need its page either.
+	hidden := finding("/hidden")
+	seedStanding(t, pool, topicID, hidden, radar.StandingHidden, "new")
+	prunableHidden := seedPage(t, pool, "https://a.example/hidden", 30*day, hidden)
+
 	matched := finding("/matched")
-	seedMatch(t, pool, topicID, matched, "seen", 0.9)
+	seedMatch(t, pool, topicID, matched, "seen")
 	keptMatched := seedPage(t, pool, "https://a.example/matched", 30*day, matched)
 
 	saved := finding("/saved")
@@ -1590,7 +1349,7 @@ func TestStore_PruneFindingContent(t *testing.T) {
 
 	// Two feeds link the same page; one of the findings matched.
 	sharedA, sharedB := finding("/shared-a"), finding("/shared-b")
-	seedMatch(t, pool, topicID, sharedB, "new", 0.8)
+	seedMatch(t, pool, topicID, sharedB, "new")
 	keptShared := seedPage(t, pool, "https://a.example/shared", 30*day, sharedA, sharedB)
 
 	// A page only the Library knows about is none of Radar's business.
@@ -1598,7 +1357,7 @@ func TestStore_PruneFindingContent(t *testing.T) {
 
 	n, err := store.PruneFindingContent(ctx, time.Now().Add(-14*day))
 	require.NoError(t, err)
-	require.Equal(t, int64(1), n)
+	require.Equal(t, int64(2), n)
 
 	exists := func(id int64) bool {
 		var ok bool
@@ -1607,18 +1366,25 @@ func TestStore_PruneFindingContent(t *testing.T) {
 		return ok
 	}
 	require.False(t, exists(prunable))
+	require.False(t, exists(prunableHidden))
 	for _, id := range []int64{keptMatched, keptSaved, keptFresh, keptShared, keptLibraryOnly} {
 		require.True(t, exists(id), "content %d must be kept", id)
 	}
 
-	// The finding outlives its page, embedding included.
+	// The finding outlives its page, with what the models read of it.
 	var contentID *int64
-	var hasEmbedding bool
 	require.NoError(t, pool.QueryRow(ctx,
-		`SELECT content_id, embedding IS NOT NULL FROM radar_findings WHERE id = $1`, unmatched).
-		Scan(&contentID, &hasEmbedding))
+		`SELECT content_id FROM radar_findings WHERE id = $1`, unmatched).Scan(&contentID))
 	require.Nil(t, contentID)
-	require.True(t, hasEmbedding)
+	f, err := store.GetFindingForEmbed(ctx, unmatched)
+	require.NoError(t, err)
+	require.True(t, f.HasEmbedding)
+	require.Equal(t, "article text", f.Article.Opening)
+
+	var started int
+	require.NoError(t, pool.QueryRow(ctx,
+		`SELECT count(*) FROM radar_findings WHERE page_start IS NOT NULL`).Scan(&started))
+	require.Equal(t, 2, started, "a page that is there needs no copy")
 }
 
 func TestStore_ListFindingsWithoutPage(t *testing.T) {
@@ -1659,7 +1425,7 @@ func TestStore_FindingContent(t *testing.T) {
 
 	e, err := store.GetFindingForEmbed(ctx, findingID)
 	require.NoError(t, err)
-	require.Nil(t, e.Text)
+	require.Equal(t, &radar.FindingForEmbed{Article: radar.Article{Heading: "Title | F"}}, e)
 
 	contentID := seedPage(t, pool, "https://a.example/post", 0)
 	require.NoError(t, store.SetFindingContent(ctx, findingID, contentID))
@@ -1670,7 +1436,7 @@ func TestStore_FindingContent(t *testing.T) {
 
 	e, err = store.GetFindingForEmbed(ctx, findingID)
 	require.NoError(t, err)
-	require.Equal(t, "article text", *e.Text)
+	require.Equal(t, "article text", e.Article.Opening)
 
 	require.ErrorIs(t, store.SetFindingContent(ctx, 424242, contentID), radar.ErrNotFound)
 	_, err = store.GetFindingForFetch(ctx, 424242)

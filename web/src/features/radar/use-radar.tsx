@@ -1,4 +1,10 @@
-import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
+import {
+  keepPreviousData,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   listTopics,
   getTopic,
@@ -21,8 +27,8 @@ export const radarKeys = {
   finding: (id: number) => ["radar", "finding", id] as const,
   status: ["radar", "status"] as const,
   feeds: ["radar", "feeds"] as const,
-  topicPreview: (description: string, marks: string) =>
-    ["radar", "topic-preview", description, marks] as const,
+  topicPreview: (description: string, except: string, marks: string) =>
+    ["radar", "topic-preview", description, except, marks] as const,
   topicMarks: (id: number) => ["radar", "topic-marks", id] as const,
 };
 
@@ -34,12 +40,18 @@ function marksKey(marks: TopicMark[]): string {
     .join(",");
 }
 
-export const MIN_PREVIEW_DESCRIPTION = 10;
+/** The shortest text the server takes for a topic or its exception. */
+export const MIN_TOPIC_TEXT = 2;
+
+/** How often a topic is asked about while its stored articles are read. */
+const CHECKING_INTERVAL_MS = 10_000;
 
 export function useTopicsQuery() {
   return useQuery({
     queryKey: radarKeys.topics,
     queryFn: listTopics,
+    refetchInterval: (query) =>
+      query.state.data?.some((t) => t.checking) ? CHECKING_INTERVAL_MS : false,
   });
 }
 
@@ -48,17 +60,45 @@ export function useTopicQuery(id: number) {
     queryKey: radarKeys.topic(id),
     queryFn: () => getTopic(id),
     enabled: Number.isFinite(id) && id > 0,
+    refetchInterval: (query) => (query.state.data?.checking ? CHECKING_INTERVAL_MS : false),
   });
 }
 
-export function useTopicPreviewQuery(description: string, marks: TopicMark[] = []) {
-  const trimmedDescription = description.trim();
+/** Reads the match lists again when counts changes: topics fill up on their own
+ * while Radar reads the stored articles. */
+export function useMatchesFollow(counts: string | undefined) {
+  const qc = useQueryClient();
+  const last = useRef(counts);
+
+  useEffect(() => {
+    if (last.current !== undefined && last.current !== counts) {
+      qc.invalidateQueries({ queryKey: ["radar", "matches"] });
+    }
+    last.current = counts;
+  }, [counts, qc]);
+}
+
+/** Asks for the preview until Radar has read everything in it, also while the
+ * user looks at one of its articles in another tab. After five minutes the
+ * models are probably down, and it asks less often. */
+export function useTopicPreviewQuery(
+  description: string,
+  except: string,
+  marks: TopicMark[] = [],
+) {
+  const about = description.trim();
+  const leftOut = except.trim().length < MIN_TOPIC_TEXT ? "" : except.trim();
 
   return useQuery({
-    queryKey: radarKeys.topicPreview(trimmedDescription, marksKey(marks)),
-    queryFn: () => previewTopic({ description: trimmedDescription, marks }),
-    enabled: trimmedDescription.length >= MIN_PREVIEW_DESCRIPTION,
-    placeholderData: (previous) => previous,
+    queryKey: radarKeys.topicPreview(about, leftOut, marksKey(marks)),
+    queryFn: () => previewTopic({ description: about, except: leftOut, marks }),
+    enabled: about.length >= MIN_TOPIC_TEXT,
+    placeholderData: keepPreviousData,
+    refetchInterval: ({ state }) => {
+      if (!state.data || state.data.status === "done") return false;
+      return state.dataUpdateCount < 150 ? 2_000 : 15_000;
+    },
+    refetchIntervalInBackground: true,
   });
 }
 
@@ -75,10 +115,9 @@ export function useMatchesQuery(filters: MatchFilters) {
     queryKey: radarKeys.matches(filters),
     queryFn: ({ pageParam }) =>
       listMatches({
+        ...filters,
         limit: PAGE_SIZE,
         offset: pageParam as number,
-        topicId: filters.topicId,
-        state: filters.state,
       }),
     initialPageParam: 0,
     getNextPageParam: (last: MatchList, all: MatchList[]) => {
@@ -130,6 +169,7 @@ export function useRadarStatusQuery() {
   return useQuery({
     queryKey: radarKeys.status,
     queryFn: getStatus,
+    refetchInterval: (query) => (query.state.data?.preparing ? 60_000 : false),
   });
 }
 

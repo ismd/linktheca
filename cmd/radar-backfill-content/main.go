@@ -1,14 +1,10 @@
 // Command radar-backfill-content downloads the pages of findings that Radar
-// found before it downloaded pages, and re-embeds those findings from them.
+// found while LINKTHECA_RADAR_FETCH_CONTENT was off, or whose download failed.
 //
 // It only queues jobs. A running linktheca-server does the work, paced per
 // site and following robots.txt like for any new finding, so it is safe to run
-// against a live instance. Findings whose page cannot be had keep being matched
-// on their title and summary.
-//
-// Re-embedded findings are not matched again by default: their topics have
-// already seen them, and matching weeks-old news would flood inboxes. Pass
-// -match to match them too, e.g. after changing the match threshold.
+// against a live instance. A finding whose page can be had is read again for
+// the topics close to it, the others stay as they are.
 //
 // In the bundled compose stack the binary ships in the backend image:
 //
@@ -39,7 +35,6 @@ const insertBatch = 500
 
 type options struct {
 	days   int
-	match  bool
 	dryRun bool
 }
 
@@ -61,7 +56,6 @@ func parseArgs(args []string) (*options, error) {
 
 	fs := flag.NewFlagSet("radar-backfill-content", flag.ContinueOnError)
 	fs.IntVar(&opts.days, "days", 7, "backfill findings discovered in the last N days")
-	fs.BoolVar(&opts.match, "match", false, "match the re-embedded findings against topics again")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "only report how many findings would be queued")
 
 	if err := fs.Parse(args); err != nil {
@@ -75,12 +69,10 @@ func parseArgs(args []string) (*options, error) {
 	return &opts, nil
 }
 
-func jobArgs(ids []int64, match bool) []river.InsertManyParams {
+func jobArgs(ids []int64) []river.InsertManyParams {
 	params := make([]river.InsertManyParams, 0, len(ids))
 	for _, id := range ids {
-		params = append(params, river.InsertManyParams{
-			Args: jobs.FetchFindingContentArgs{FindingID: id, Reembed: true, SkipMatch: !match},
-		})
+		params = append(params, river.InsertManyParams{Args: jobs.FetchFindingContentArgs{FindingID: id}})
 	}
 
 	return params
@@ -121,7 +113,7 @@ func run(opts *options) error {
 		return fmt.Errorf("river client: %w", err)
 	}
 
-	params := jobArgs(ids, opts.match)
+	params := jobArgs(ids)
 	for start := 0; start < len(params); start += insertBatch {
 		end := min(start+insertBatch, len(params))
 		if _, err := client.InsertMany(ctx, params[start:end]); err != nil {
@@ -129,8 +121,7 @@ func run(opts *options) error {
 		}
 	}
 
-	logger.Info("queued page downloads; a running linktheca-server works through them",
-		"count", len(params), "match", opts.match)
+	logger.Info("queued page downloads; a running linktheca-server works through them", "count", len(params))
 
 	return nil
 }

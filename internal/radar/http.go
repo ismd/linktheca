@@ -72,9 +72,6 @@ func writeRadarError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidInput):
 		httpx.WriteError(w, http.StatusBadRequest, "bad_request", err.Error())
-	case errors.Is(err, ErrEmbedderUnavailable):
-		httpx.WriteError(w, http.StatusServiceUnavailable, "embedder_unavailable",
-			"embedding service is unavailable, try again later")
 	case errors.Is(err, ErrDuplicate):
 		httpx.WriteError(w, http.StatusConflict, "duplicate", "resource already exists")
 	case errors.Is(err, ErrQuotaExceeded):
@@ -403,6 +400,14 @@ func (h *HTTP) listMatches(w http.ResponseWriter, r *http.Request) {
 		params.State = &state
 	}
 
+	if standing := q.Get("standing"); standing != "" {
+		if standing != StandingMatch && standing != StandingMaybe {
+			httpx.WriteError(w, http.StatusBadRequest, "bad_request", "standing must be match|maybe")
+			return
+		}
+		params.Standing = standing
+	}
+
 	if l, err := strconv.Atoi(q.Get("limit")); err == nil {
 		params.Limit = l
 	}
@@ -444,8 +449,13 @@ func (h *HTTP) status(w http.ResponseWriter, r *http.Request) {
 		writeRadarError(w, err)
 		return
 	}
+	preparing, err := h.svc.Preparing(r.Context(), userID)
+	if err != nil {
+		writeRadarError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, RadarStatus{
-		LastSweepAt: last, MaxUserFeeds: h.svc.MaxUserFeeds(),
+		LastSweepAt: last, MaxUserFeeds: h.svc.MaxUserFeeds(), Preparing: preparing,
 	})
 }
 

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { describe, it, expect, beforeEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -11,18 +12,21 @@ import type { TopicWithStats } from "../types";
 
 const topic: TopicWithStats = {
   id: 7, userId: 1, name: "Old name", description: "Old description, long enough.",
-  matchThreshold: 0.55, matchCutoff: 0.55, isActive: true, hasEmbedding: true,
+  except: null, isActive: true, checking: false, leftToCheck: null,
   createdAt: new Date(), updatedAt: new Date(),
   stats: {
-    newCount: 0, totalCount: 0, sourceCount: 0, lastMatchAt: null,
+    newCount: 0, totalCount: 0, sourceCount: 0, lastMatchAt: null, maybeCount: 0,
     markedRelevant: 0, markedIrrelevant: 0,
   },
 };
 
 function Wrap({ children }: { children: React.ReactNode }) {
-  const qc = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+  const [qc] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      }),
+  );
   return (
     <QueryClientProvider client={qc}>
       {children}
@@ -43,7 +47,8 @@ beforeEach(() => {
   // The dialog previews the description and loads the topic's marks.
   server.use(
     http.post("/api/radar/topics/preview", () =>
-      HttpResponse.json({ items: [], threshold: 0.18 })),
+      HttpResponse.json({ status: "done", items: [], close: 0, line: 0.5 })),
+    http.get("/api/radar/status", () => HttpResponse.json({ last_sweep_at: null })),
     http.get("/api/radar/topics/7/feedback", () => HttpResponse.json({ items: [] })),
   );
 });
@@ -56,9 +61,9 @@ describe("EditTopicDialog", () => {
         captured = (await request.json()) as Record<string, unknown>;
         return HttpResponse.json({
           id: 7, user_id: 1, name: "Old name", description: "New description, long enough.",
-          match_threshold: 0.55, is_active: true, has_embedding: true,
+          except: null, is_active: true, checking: false,
           created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
-          stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null },
+          stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null, maybe_count: 0 },
         });
       }),
     );
@@ -88,9 +93,9 @@ describe("EditTopicDialog", () => {
         captured = (await request.json()) as Record<string, unknown>;
         return HttpResponse.json({
           id: 7, user_id: 1, name: "Fresh name", description: "Old description, long enough.",
-          match_threshold: 0.55, is_active: true, has_embedding: true,
+          except: null, is_active: true, checking: false,
           created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
-          stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null },
+          stats: { new_count: 0, total_count: 0, source_count: 0, last_match_at: null, maybe_count: 0 },
         });
       }),
     );
@@ -111,12 +116,44 @@ describe("EditTopicDialog", () => {
     expect(captured).toEqual({ name: "Fresh name" });
   });
 
-  it("shows specific error on 503 embedder and stays open", async () => {
+  it("changes the exception and removes it", async () => {
+    const captured: unknown[] = [];
+    server.use(
+      http.patch("/api/radar/topics/7", async ({ request }) => {
+        captured.push(await request.json());
+        return HttpResponse.json({
+          id: 7, user_id: 1, name: "Old name", description: "Old description, long enough.",
+          except: null, is_active: true, checking: true,
+          created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <EditTopicDialog topic={topic} open={true} onOpenChange={() => {}} />,
+      { wrapper: Wrap },
+    );
+    await user.type(screen.getByLabelText("Except"), "Job offers");
+    await user.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(captured).toEqual([{ except: "Job offers" }]));
+
+    const excepting = { ...topic, except: "Job offers" };
+    rerender(<EditTopicDialog topic={excepting} open={false} onOpenChange={() => {}} />);
+    rerender(<EditTopicDialog topic={excepting} open={true} onOpenChange={() => {}} />);
+    expect(screen.getByLabelText("Except")).toHaveValue("Job offers");
+    await user.clear(screen.getByLabelText("Except"));
+    await user.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(captured).toHaveLength(2));
+    expect(captured[1]).toEqual({ except: "" });
+  });
+
+  it("shows the server's objection and stays open", async () => {
     server.use(
       http.patch("/api/radar/topics/7", () =>
         HttpResponse.json(
-          { error: "embedder_unavailable", message: "embedding service is unavailable" },
-          { status: 503 },
+          { error: "bad_request", message: "at most 200 marks" },
+          { status: 400 },
         )),
     );
 
@@ -136,7 +173,7 @@ describe("EditTopicDialog", () => {
     await user.type(desc, "Changed description, long enough.");
     await user.click(screen.getByRole("button", { name: /save/i }));
 
-    expect(await screen.findByText(/embedder/i)).toBeInTheDocument();
+    expect(await screen.findByText("at most 200 marks")).toBeInTheDocument();
     expect(closed).toBe(false);
   });
 
@@ -152,14 +189,18 @@ describe("EditTopicDialog", () => {
         })),
       http.post("/api/radar/topics/preview", () =>
         HttpResponse.json({
-          items: [{ similarity: 0.35, finding: rawFinding(4, "Steam Deck OLED review") }],
-          threshold: 0.3,
+          status: "done",
+          items: [{
+            standing: "match", confidence: 0.9, far: false, rejected: false, finding: rawFinding(4, "Steam Deck OLED review"),
+          }],
+          close: 1,
+          line: 0.5,
         })),
       http.patch("/api/radar/topics/7", async ({ request }) => {
         captured = (await request.json()) as Record<string, unknown>;
         return HttpResponse.json({
           id: 7, user_id: 1, name: "Old name", description: "Old description, long enough.",
-          match_threshold: 0.18, match_cutoff: 0.3, is_active: true, has_embedding: true,
+          except: null, is_active: true, checking: false,
           created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
         });
       }),
@@ -200,7 +241,7 @@ describe("EditTopicDialog", () => {
         captured = (await request.json()) as Record<string, unknown>;
         return HttpResponse.json({
           id: 7, user_id: 1, name: "New name", description: "Old description, long enough.",
-          match_threshold: 0.18, is_active: true, has_embedding: true,
+          except: null, is_active: true, checking: false,
           created_at: "2026-05-01T10:00:00Z", updated_at: "2026-05-02T10:00:00Z",
         });
       }),
