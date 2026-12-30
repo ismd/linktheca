@@ -78,7 +78,10 @@ services:
           printf '[judge]\nmodel = /models/%s\nctxcp = 0\n' $$judge >> /tmp/models.ini
         fi
 
-        set -- --models-preset /tmp/models.ini --models-max "$$LOADED" --sleep-idle-seconds "$$IDLE_SECONDS"
+        set -- --models-preset /tmp/models.ini --models-max "$$LOADED"
+        if [ "$$IDLE_SECONDS" != 0 ]; then
+          set -- "$$@" --sleep-idle-seconds "$$IDLE_SECONDS"
+        fi
         if [ "$$THREADS" != 0 ]; then
           set -- "$$@" --threads "$$THREADS"
         fi
