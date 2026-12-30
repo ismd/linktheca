@@ -86,6 +86,8 @@ export type PreviewTopicInput = {
   description: string;
   except?: string;
   marks?: TopicMark[];
+  /** Has more than the first few articles read. */
+  more?: boolean;
 };
 
 /** What a topic would find, as far as Radar has read by now: ask again until
@@ -94,6 +96,7 @@ export async function previewTopic(input: PreviewTopicInput): Promise<TopicPrevi
   const body: Record<string, unknown> = { description: input.description };
   if (input.except) body.except = input.except;
   if (input.marks?.length) body.feedback = feedbackBody(input.marks);
+  if (input.more) body.more = true;
   const raw = await apiFetch<unknown>(`/radar/topics/preview`, {
     method: "POST",
     body: JSON.stringify(body),

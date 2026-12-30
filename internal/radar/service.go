@@ -549,7 +549,7 @@ func (s *Service) PreviewTopic(ctx context.Context, userID int64, req PreviewTop
 	if err != nil {
 		return nil, err
 	}
-	draft := Draft{UserID: userID, QuestionID: question.ID}
+	draft := Draft{UserID: userID, QuestionID: question.ID, More: req.More}
 	settled := question.Settled
 	if except != nil && *except != "" {
 		q, err := s.store.AskQuestion(ctx, *except)
@@ -583,7 +583,7 @@ func (s *Service) PreviewTopic(ctx context.Context, userID int64, req PreviewTop
 	}
 
 	preview.Status, preview.Close, preview.Line = PreviewDone, near, Confidence(line)
-	for _, r := range rows {
+	for _, r := range draft.visible(rows) {
 		row := PreviewRow{
 			Standing:   r.standing(draft, line),
 			Confidence: confidenceOf(r.Margin),

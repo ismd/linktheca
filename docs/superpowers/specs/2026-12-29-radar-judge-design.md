@@ -203,7 +203,7 @@ days are read by the judge like everything else.
   queue: nothing is lost with a job.
 - A new or edited topic is checked right away against the stored articles.
 - **`embed_finding`** wakes the topics whose score the new article reaches.
-- **`check_draft`** does the same for the ten rows of the topic dialog, only
+- **`check_draft`** does the same for the rows of the topic dialog, only
   while the dialog keeps asking. It works for up to a minute, because somebody
   waits: every time it lets something else go first, both models may have to be
   loaded again.
@@ -229,11 +229,13 @@ one site are kept per process, so `radar_fetch` belongs on one node.
 ## Interface
 
 - **Topic dialog:** description from 2 characters, an "Except" field, and the
-  ten closest articles with the judge's answer appearing row by row: per cent,
+  closest articles with the judge's answer appearing row by row: per cent,
   "maybe", or "left out" for what is about the topic and its exception. What
   would not match is folded away and can still be marked: articles too far from
   the topic to be read at once, those the judge rejected when it is done. The
-  dialog says from what per cent on an article is a match; marks move it.
+  dialog says from what per cent on an article is a match; marks move it. The
+  judge reads five articles and, when asked for more, five others: somebody
+  waits for every one of them, and a saved topic has all of them read anyway.
 - **Topic page:** the found articles, "Maybe about this topic" below them, and a
   note while the stored articles are still being checked.
 - Confidence is shown in per cent. Raw scores are gone.

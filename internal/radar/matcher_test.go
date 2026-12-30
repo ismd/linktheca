@@ -351,6 +351,37 @@ func TestMatcher_CheckDraft(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestMatcher_CheckDraft_more(t *testing.T) {
+	f := newMatcherFixture(t)
+	ctx := t.Context()
+	for i := range 7 {
+		f.embedded(t, fmt.Sprintf("RUST %d", i))
+	}
+	q, err := f.store.AskQuestion(ctx, "RUST")
+	require.NoError(t, err)
+	_, err = f.pool.Exec(ctx, `UPDATE radar_questions SET created_at = created_at - interval '2 seconds'`)
+	require.NoError(t, err)
+
+	draft := radar.Draft{UserID: f.user, QuestionID: q.ID}
+	check := func() {
+		t.Helper()
+		// The first turn may end with the vector.
+		for range 2 {
+			_, err := f.store.AskQuestion(ctx, "RUST")
+			require.NoError(t, err)
+			_, err = f.matcher.CheckDraft(ctx, draft)
+			require.NoError(t, err)
+		}
+	}
+
+	check()
+	require.Len(t, f.models.Read(), 5)
+
+	draft.More = true
+	check()
+	require.Len(t, f.models.Read(), 7, "only what has not been read yet")
+}
+
 // Without a judge the scores decide, by the same rules.
 func TestMatcher_ScoreJudge(t *testing.T) {
 	f := newMatcherFixture(t)

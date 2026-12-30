@@ -227,14 +227,25 @@ function summary({ status, items }: TopicPreview): string {
   return count("maybe") > 0 ? `${found} · ${count("maybe")} maybe` : found;
 }
 
+/** The user asked for more to be read for a text. */
+type More = {
+  text: string;
+  /** The rows that were folded away by then. They stay so. */
+  folded: Set<number>;
+};
+
 /** Whether a row is folded away: what is too far at once, what Radar has read
  * and rejected when it is done, so that rows stay put while it reads. */
-function isFolded(row: Row, done: boolean): boolean {
-  return row.standing === "no" && row.rejected && (row.far || done);
+function isFolded(row: Row, done: boolean, before?: Set<number>): boolean {
+  return (
+    row.standing === "no" && row.rejected && (row.far || done || !!before?.has(row.finding.id))
+  );
 }
 
-function foldedLabel(count: number, done: boolean, alone: boolean): string {
-  if (!done) return `${count} more ${count === 1 ? "is" : "are"} too far from the topic to be read.`;
+function foldedLabel(rows: Row[], alone: boolean): string {
+  const count = rows.length;
+  if (!alone && rows.every((r) => r.far))
+    return `${count} more ${count === 1 ? "is" : "are"} too far from the topic to be read.`;
   if (alone) return `${count} ${count === 1 ? "article" : "articles"} would not match.`;
   return `${count} ${count === 1 ? "other" : "others"} would not match.`;
 }
@@ -257,14 +268,17 @@ type Props = {
 export function TopicPreviewPanel({ description, except = "", marks = [], onMarksChange }: Props) {
   const about = useDebouncedValue(description, DEBOUNCE_MS);
   const leftOut = useDebouncedValue(except, DEBOUNCE_MS);
-  const query = useTopicPreviewQuery(about, leftOut, marks);
+  const text = JSON.stringify([about.trim(), leftOut.trim()]);
+  const [asked, setAsked] = useState<More | null>(null);
+  const extra = asked?.text === text ? asked : null; // another text starts anew
+  const query = useTopicPreviewQuery(about, leftOut, marks, extra !== null);
 
   const tooShort = about.trim().length < MIN_TOPIC_TEXT;
   const preview = query.data;
   const items = preview?.items ?? [];
   const done = preview?.status === "done";
-  const folded = items.filter((i) => isFolded(i, done));
-  const shown = items.filter((i) => !isFolded(i, done));
+  const folded = items.filter((i) => isFolded(i, done, extra?.folded));
+  const shown = items.filter((i) => !folded.includes(i));
   const reading = !preview || preview.status === "reading";
   // Rows of the text before the last change are not about this one.
   const progress = !preview || query.isPlaceholderData ? "reading the topic…" : summary(preview);
@@ -309,12 +323,16 @@ export function TopicPreviewPanel({ description, except = "", marks = [], onMark
       ) : items.length === 0 ? (
         <Note>There are no articles in your feeds to try this on yet.</Note>
       ) : shown.length === 0 ? (
-        <Note>Nothing in your feeds matches this yet. Radar will watch for it.</Note>
+        <Note>
+          {more > 0
+            ? "None of the closest articles matches."
+            : "Nothing in your feeds matches this yet. Radar will watch for it."}
+        </Note>
       ) : (
         <ul className="flex flex-col">{shown.map(previewRow)}</ul>
       )}
       {!tooShort && !reading && folded.length > 0 && (
-        <FoldedRows label={foldedLabel(folded.length, done, shown.length === 0)}>
+        <FoldedRows label={foldedLabel(folded, shown.length === 0)}>
           {folded.map(previewRow)}
         </FoldedRows>
       )}
@@ -327,8 +345,19 @@ export function TopicPreviewPanel({ description, except = "", marks = [], onMark
       )}
       {!tooShort && more > 0 && (
         <Note>
-          {more} more stored {more === 1 ? "article comes" : "articles come"} close. Radar reads
-          them once you save.
+          {more} more stored {more === 1 ? "article comes" : "articles come"} close. Radar reads{" "}
+          {more === 1 ? "it" : "them"} once you save.
+          {extra === null && !query.isPlaceholderData && (
+            <button
+              type="button"
+              className="ml-3 label-sc text-muted-foreground underline-offset-2 hover:text-ink hover:underline"
+              onClick={() =>
+                setAsked({ text, folded: new Set(folded.map((r) => r.finding.id)) })
+              }
+            >
+              Read more now
+            </button>
+          )}
         </Note>
       )}
       {!tooShort && <PreparingNote />}

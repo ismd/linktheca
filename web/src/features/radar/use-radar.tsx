@@ -27,8 +27,8 @@ export const radarKeys = {
   finding: (id: number) => ["radar", "finding", id] as const,
   status: ["radar", "status"] as const,
   feeds: ["radar", "feeds"] as const,
-  topicPreview: (description: string, except: string, marks: string) =>
-    ["radar", "topic-preview", description, except, marks] as const,
+  topicPreview: (description: string, except: string, marks: string, more: boolean) =>
+    ["radar", "topic-preview", description, except, marks, more] as const,
   topicMarks: (id: number) => ["radar", "topic-marks", id] as const,
 };
 
@@ -85,13 +85,14 @@ export function useTopicPreviewQuery(
   description: string,
   except: string,
   marks: TopicMark[] = [],
+  more = false,
 ) {
   const about = description.trim();
   const leftOut = except.trim().length < MIN_TOPIC_TEXT ? "" : except.trim();
 
   return useQuery({
-    queryKey: radarKeys.topicPreview(about, leftOut, marksKey(marks)),
-    queryFn: () => previewTopic({ description: about, except: leftOut, marks }),
+    queryKey: radarKeys.topicPreview(about, leftOut, marksKey(marks), more),
+    queryFn: () => previewTopic({ description: about, except: leftOut, marks, more }),
     enabled: about.length >= MIN_TOPIC_TEXT,
     placeholderData: keepPreviousData,
     refetchInterval: ({ state }) => {

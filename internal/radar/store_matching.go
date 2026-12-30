@@ -709,6 +709,8 @@ type Draft struct {
 	QuestionID int64 `json:"question_id"`
 	// ExceptID is the question of the draft's exception, 0 without one.
 	ExceptID int64 `json:"except_id,omitempty"`
+	// More is true when the author wants more than the first few articles read.
+	More bool `json:"more,omitempty"`
 }
 
 // DraftRows returns the stored articles closest to a draft with vector vec and

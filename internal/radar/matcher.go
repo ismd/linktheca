@@ -174,7 +174,7 @@ func (m *Matcher) draftStep(ctx context.Context, d Draft) (more bool, err error)
 	if err != nil {
 		return false, err
 	}
-	for _, row := range rows {
+	for _, row := range d.visible(rows) {
 		question := row.unread(d)
 		if question == 0 {
 			continue

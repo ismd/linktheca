@@ -1,9 +1,34 @@
 package radar
 
-// previewLimit is how many articles the topic dialog shows. The judge reads all
-// of them that are not too far, so it is also how long the author of a draft
+// How many of the articles closest to a draft the topic dialog shows. The judge
+// reads all of them that are not too far, so it is also how long the author
 // waits.
-const previewLimit = 10
+const (
+	previewLimit = 10
+	// previewFirst is how many are read before the author asks for more.
+	previewFirst = 5
+)
+
+// visible drops the rows that are to be read only when the author asks for
+// more. Those too far to be read cost nothing and stay.
+func (d Draft) visible(rows []DraftRow) []DraftRow {
+	if d.More {
+		return rows
+	}
+
+	out, near := make([]DraftRow, 0, len(rows)), 0
+	for _, r := range rows {
+		if !r.far() {
+			if near == previewFirst {
+				continue
+			}
+			near++
+		}
+		out = append(out, r)
+	}
+
+	return out
+}
 
 // far reports whether a row is too far from the draft to be read. It would not
 // be read for the saved topic either.

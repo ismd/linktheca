@@ -134,6 +134,33 @@ describe("TopicPreviewPanel", () => {
     ]);
   });
 
+  it("has more read when asked, until the text changes", async () => {
+    const first = [row(1, "One", "match", 0.9), row(2, "Two", "no", 0.1)];
+    const sent = answer(
+      { status: "done", items: first, close: 40 },
+      { status: "checking", items: [...first, row(3, "Three", "pending", null)], close: 40 },
+      { status: "done", items: [...first, row(3, "Three", "maybe", 0.4)], close: 40 },
+      { status: "done", items: first, close: 40 },
+    );
+    const user = userEvent.setup();
+    const { rerender } = render(<TopicPreviewPanel description={DESCRIPTION} />, { wrapper: Wrap });
+
+    await user.click(await screen.findByRole("button", { name: "Read more now" }));
+    expect(await screen.findByText("read 2 of 3…")).toBeInTheDocument();
+    expect(sent[1]).toEqual({ description: DESCRIPTION, more: true });
+    expect(screen.queryByText("Two")).not.toBeInTheDocument(); // stays folded away
+    expect(screen.getByText("1 other would not match.")).toBeInTheDocument();
+
+    expect(await screen.findByText("1 match · 1 maybe", {}, { timeout: 4_000 })).toBeInTheDocument();
+    expect(screen.getByText(/37 more stored articles come close/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Read more now" })).not.toBeInTheDocument();
+
+    rerender(<TopicPreviewPanel description="Podman" />);
+    await waitFor(() => expect(sent).toHaveLength(4));
+    expect(sent[3]).toEqual({ description: "Podman" });
+    expect(await screen.findByRole("button", { name: "Read more now" })).toBeInTheDocument();
+  });
+
   it("keeps a row in place when its own mark rejects it", async () => {
     const marked = { ...row(1, "Smaller images", "no", 0.41), rejected: false };
     answer({ status: "done", items: [marked, row(2, "Docker 30 is out", "no", 0.03)] });

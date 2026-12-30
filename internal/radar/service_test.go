@@ -868,6 +868,32 @@ func TestService_PreviewTopic_follows(t *testing.T) {
 	require.Len(t, queue.drafts, 3)
 }
 
+func TestService_PreviewTopic_more(t *testing.T) {
+	store, queue := newMockStore(), &fakeQueue{}
+	store.questions["Go"] = &radar.Question{ID: 1, Vec: unitVec(1).Slice(), Settled: true}
+	for i := range 7 {
+		store.draftRows = append(store.draftRows, draftRow(int64(i+1), 0.5, new(float32(2)), nil))
+	}
+	store.draftRows[6].Margin = nil
+	store.draftRows = append(store.draftRows, draftRow(8, 0.1, nil, nil))
+	store.draftClose = 7
+	svc := radar.NewService(store, queue)
+
+	got, err := svc.PreviewTopic(t.Context(), 1, radar.PreviewTopicRequest{Description: "Go"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"match", "match", "match", "match", "match", "no"}, rowStandings(got))
+	require.True(t, got.Items[5].Far, "what is too far costs nothing to show")
+	require.Equal(t, radar.PreviewDone, got.Status)
+	require.Equal(t, 7, got.Close)
+	require.Empty(t, queue.drafts)
+
+	got, err = svc.PreviewTopic(t.Context(), 1, radar.PreviewTopicRequest{Description: "Go", More: true})
+	require.NoError(t, err)
+	require.Len(t, got.Items, 8)
+	require.Equal(t, radar.PreviewChecking, got.Status)
+	require.Equal(t, []radar.Draft{{UserID: 1, QuestionID: 1, More: true}}, queue.drafts)
+}
+
 func rowStandings(p *radar.TopicPreview) []string {
 	out := []string{}
 	for _, r := range p.Items {

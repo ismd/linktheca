@@ -294,6 +294,8 @@ type UpdateTopicParams struct {
 type PreviewTopicRequest struct {
 	Description string  `json:"description"`
 	Except      *string `json:"except,omitempty"`
+	// More asks for more than the first few articles to be read.
+	More bool `json:"more,omitempty"`
 	// Feedback holds the marks given so far. They move the draft's line the
 	// way they would move the topic's.
 	Feedback []TopicFeedback `json:"feedback,omitempty"`
