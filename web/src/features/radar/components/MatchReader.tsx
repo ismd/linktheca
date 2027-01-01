@@ -32,7 +32,7 @@ function MatchVerdict({ match: m }: { match: MatchView }) {
 
   return (
     <div
-      className="mb-10 flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-rule py-3"
+      className="mb-10 flex flex-wrap items-center gap-x-4 gap-y-2 border-y border-rule py-3 wrap-anywhere"
       aria-live="polite"
     >
       {verdict === null ? (
@@ -109,7 +109,10 @@ export function MatchReader({ matchId }: Props) {
       <FindingArticle
         finding={m.finding}
         stamps={
-          <Link to={topicPath} className="stamp text-ink hover:text-vermillion">
+          <Link
+            to={topicPath}
+            className="stamp whitespace-normal wrap-anywhere text-ink hover:text-vermillion"
+          >
             {m.topicName}
           </Link>
         }
