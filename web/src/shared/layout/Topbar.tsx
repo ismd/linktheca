@@ -5,9 +5,11 @@ import { useAddLinkStore } from "@/features/library/use-add-link-store";
 
 type Props = {
   onMenuClick: () => void;
+  /** Receives the element that PageBackLink renders into. */
+  slotRef: React.Ref<HTMLDivElement>;
 };
 
-export function Topbar({ onMenuClick }: Props) {
+export function Topbar({ onMenuClick, slotRef }: Props) {
   const openAddLink = useAddLinkStore((s) => s.open);
 
   return (
@@ -21,6 +23,8 @@ export function Topbar({ onMenuClick }: Props) {
       >
         <Menu className="h-5 w-5" strokeWidth={1.5} />
       </Button>
+
+      <div ref={slotRef} className="min-w-0 ml-4 mr-4 lg:ml-0" />
 
       <div className="ml-auto flex items-center gap-3">
         <Button

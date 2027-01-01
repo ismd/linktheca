@@ -7,6 +7,7 @@ import { http, HttpResponse } from "msw";
 import { server } from "@/test/setup";
 import { useAuthStore } from "@/features/auth/store";
 import { Toaster } from "@/shared/ui/sonner";
+import { AppShell } from "@/shared/layout/AppShell";
 import { MatchReader } from "./MatchReader";
 
 const rawMatch = (state: "new" | "seen") => ({
@@ -145,14 +146,15 @@ describe("MatchReader", () => {
     );
     render(
       <Wrap>
-        <MatchReader matchId={42} />
+        <AppShell>
+          <MatchReader matchId={42} />
+        </AppShell>
       </Wrap>,
     );
-    const links = await screen.findAllByRole("link");
-    const topicLinks = links.filter(
-      (l) => l.getAttribute("href") === "/radar/topics/7",
-    );
-    expect(topicLinks).toHaveLength(2);
+    expect(await screen.findByRole("link", { name: "← Back to Local-first" }))
+      .toHaveAttribute("href", "/radar/topics/7");
+    expect(screen.getByRole("link", { name: "Local-first" }))
+      .toHaveAttribute("href", "/radar/topics/7");
   });
 
   it("marks the match as not about its topic and takes the mark back", async () => {

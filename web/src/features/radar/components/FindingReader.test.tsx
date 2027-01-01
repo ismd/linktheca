@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { http, HttpResponse } from "msw";
 import { server } from "@/test/setup";
 import { useAuthStore } from "@/features/auth/store";
+import { AppShell } from "@/shared/layout/AppShell";
 import { FindingReader } from "./FindingReader";
 
 const rawFinding = {
@@ -38,7 +39,7 @@ describe("FindingReader", () => {
     server.use(
       http.get("/api/radar/findings/100", () => HttpResponse.json(rawFinding)),
     );
-    render(<Wrap><FindingReader findingId={100} /></Wrap>);
+    render(<Wrap><AppShell><FindingReader findingId={100} /></AppShell></Wrap>);
 
     expect(await screen.findByRole("heading", { name: "Tiny Brutalism" })).toBeInTheDocument();
     expect(screen.getByText("article").tagName).toBe("EM");

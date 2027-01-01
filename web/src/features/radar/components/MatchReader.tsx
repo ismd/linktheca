@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { ApiError } from "@/shared/api/errors";
+import { PageBackLink } from "@/shared/layout/PageBackLink";
 import { Button } from "@/shared/ui/button";
 import { percent } from "../finding";
 import { useMatchQuery } from "../use-radar";
@@ -88,36 +89,32 @@ export function MatchReader({ matchId }: Props) {
 
   if (q.isError) {
     return (
-      <ReaderError
-        notFound={q.error instanceof ApiError && q.error.status === 404}
-        notFoundTitle="Match not found"
-        failure="Couldn’t load this match."
-      />
+      <>
+        <PageBackLink to="/radar">Back to radar</PageBackLink>
+        <ReaderError
+          notFound={q.error instanceof ApiError && q.error.status === 404}
+          notFoundTitle="Match not found"
+          failure="Couldn’t load this match."
+        />
+      </>
     );
   }
 
   const m = q.data!;
+  const topicPath = `/radar/topics/${m.topicId}`;
 
   return (
-    <FindingArticle
-      finding={m.finding}
-      backLink={
-        <Link
-          to={`/radar/topics/${m.topicId}`}
-          className="back-link inline-block mb-10"
-        >
-          ← Back to {m.topicName}
-        </Link>
-      }
-      stamps={
-        <Link
-          to={`/radar/topics/${m.topicId}`}
-          className="stamp text-ink hover:text-vermillion"
-        >
-          {m.topicName}
-        </Link>
-      }
-      aside={<MatchVerdict match={m} />}
-    />
+    <>
+      <PageBackLink to={topicPath}>Back to {m.topicName}</PageBackLink>
+      <FindingArticle
+        finding={m.finding}
+        stamps={
+          <Link to={topicPath} className="stamp text-ink hover:text-vermillion">
+            {m.topicName}
+          </Link>
+        }
+        aside={<MatchVerdict match={m} />}
+      />
+    </>
   );
 }

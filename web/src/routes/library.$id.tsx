@@ -5,6 +5,7 @@ import { useUpdateItem } from "@/features/library/use-mutations";
 import { ReadingProgress } from "@/features/library/components/ReadingProgress";
 import { ReaderHeader } from "@/features/library/components/ReaderHeader";
 import { ReaderActions } from "@/features/library/components/ReaderActions";
+import { PageBackLink } from "@/shared/layout/PageBackLink";
 import { ErrorPanel } from "@/shared/ui/ErrorPanel";
 import { ArticleBody } from "@/shared/ui/article-body";
 import { useMarkReadOnScroll } from "@/features/library/components/useMarkReadOnScroll";
@@ -24,6 +25,15 @@ function LoadingState() {
 }
 
 export default function LibraryItemRoute() {
+  return (
+    <>
+      <PageBackLink to="/library">Back to library</PageBackLink>
+      <LibraryItem />
+    </>
+  );
+}
+
+function LibraryItem() {
   const { id } = useParams();
   const itemId = Number(id);
   const navigate = useNavigate();
@@ -83,14 +93,7 @@ export default function LibraryItemRoute() {
   return (
     <>
       <ReadingProgress />
-      <article className="max-w-[720px] mx-auto px-4 pt-8 pb-20">
-        <Link
-          to="/library"
-          className="back-link inline-block mb-10"
-        >
-          ← Back to library
-        </Link>
-
+      <article className="max-w-[720px] mx-auto px-4 pt-10 pb-20">
         <ReaderHeader detail={d} />
 
         {fetchFailed ? (

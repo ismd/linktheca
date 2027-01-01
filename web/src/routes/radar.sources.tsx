@@ -38,6 +38,7 @@ export default function SourcesRoute() {
 
   return (
     <div>
+      <PageBackLink to="/radar">Back to inbox</PageBackLink>
       <PageHeader
         title="Sources"
         subtitle={
@@ -45,12 +46,7 @@ export default function SourcesRoute() {
             ? `${items.length} feeds · ${subscribedCount} subscribed · changes apply from the next sweep`
             : "Feeds this instance watches"
         }
-        actions={
-          <>
-            <PageBackLink to="/radar">Back to inbox</PageBackLink>
-            <Button onClick={() => setAddOpen(true)}>Add source</Button>
-          </>
-        }
+        actions={<Button onClick={() => setAddOpen(true)}>Add source</Button>}
       />
       <div className="px-4 lg:px-8 pb-10">
         <SectionHeader

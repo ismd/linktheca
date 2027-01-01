@@ -44,8 +44,6 @@ export function ReaderError({
 
 type Props = {
   finding: MatchFinding;
-  /** Where the reader came from, shown above the header. */
-  backLink: ReactNode;
   /** Stamps shown above the title. */
   stamps?: ReactNode;
   /** Shown between the header and the article, e.g. the topic marks. */
@@ -54,7 +52,7 @@ type Props = {
 
 /** The reader body shared by a match and a bare finding: title, byline,
  * the downloaded article (or its summary), and the actions under it. */
-export function FindingArticle({ finding: f, backLink, stamps, aside }: Props) {
+export function FindingArticle({ finding: f, stamps, aside }: Props) {
   const [saving, setSaving] = useState(false);
   const title = f.title ?? f.url;
   const source = findingSource(f);
@@ -78,9 +76,7 @@ export function FindingArticle({ finding: f, backLink, stamps, aside }: Props) {
   }
 
   return (
-    <article className="max-w-[720px] mx-auto px-4 pt-8 pb-20">
-      {backLink}
-
+    <article className="max-w-[720px] mx-auto px-4 pt-10 pb-20">
       <header className="mb-10">
         {stamps && (
           <div className="flex items-center gap-3 mb-6 flex-wrap">{stamps}</div>

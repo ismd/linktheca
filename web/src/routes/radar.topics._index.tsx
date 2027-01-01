@@ -33,15 +33,11 @@ export default function TopicsListRoute() {
 
   return (
     <div>
+      <PageBackLink to="/radar">Back to inbox</PageBackLink>
       <PageHeader
         title="Topics"
         subtitle="Everything on your radar"
-        actions={
-          <>
-            <PageBackLink to="/radar">Back to inbox</PageBackLink>
-            <Button onClick={openNewTopic}>+ New topic</Button>
-          </>
-        }
+        actions={<Button onClick={openNewTopic}>+ New topic</Button>}
       />
       <div className="px-4 lg:px-8 pt-8 pb-10">
         {topics.isLoading && <LoadingGrid />}

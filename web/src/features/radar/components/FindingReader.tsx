@@ -1,5 +1,5 @@
-import { Link } from "react-router";
 import { ApiError } from "@/shared/api/errors";
+import { PageBackLink } from "@/shared/layout/PageBackLink";
 import { useFindingQuery } from "../use-radar";
 import { FindingArticle, ReaderError, ReaderSkeleton } from "./FindingArticle";
 
@@ -8,6 +8,15 @@ type Props = { findingId: number };
 /** Reads a finding that is not (necessarily) a match — what a topic preview
  * row opens, so the article can be checked before the topic is saved. */
 export function FindingReader({ findingId }: Props) {
+  return (
+    <>
+      <PageBackLink to="/radar">Back to radar</PageBackLink>
+      <Finding findingId={findingId} />
+    </>
+  );
+}
+
+function Finding({ findingId }: Props) {
   const q = useFindingQuery(findingId);
 
   if (q.isLoading) {
@@ -24,14 +33,5 @@ export function FindingReader({ findingId }: Props) {
     );
   }
 
-  return (
-    <FindingArticle
-      finding={q.data!}
-      backLink={
-        <Link to="/radar" className="back-link inline-block mb-10">
-          ← Back to radar
-        </Link>
-      }
-    />
-  );
+  return <FindingArticle finding={q.data!} />;
 }

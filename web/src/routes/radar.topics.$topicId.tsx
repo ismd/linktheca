@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { ApiError } from "@/shared/api/errors";
+import { PageBackLink } from "@/shared/layout/PageBackLink";
 import { Button } from "@/shared/ui/button";
 import { useTopicQuery, useMatchesFollow, useMatchesQuery } from "@/features/radar/use-radar";
 import { useUpdateTopic, useDeleteTopic } from "@/features/radar/use-mutations";
@@ -17,6 +18,15 @@ import { DeleteTopicConfirm } from "@/features/radar/components/DeleteTopicConfi
 import { ErrorPanel } from "@/shared/ui/ErrorPanel";
 
 export default function TopicRoute() {
+  return (
+    <>
+      <PageBackLink to="/radar/topics">Back to topics</PageBackLink>
+      <Topic />
+    </>
+  );
+}
+
+function Topic() {
   const { topicId } = useParams();
   const id = Number(topicId);
   const topic = useTopicQuery(id);
@@ -49,7 +59,7 @@ export default function TopicRoute() {
         {notFound ? (
           <div className="text-center py-20">
             <h1 className="display-tight text-3xl text-ink mb-3">Topic not found</h1>
-            <Link to="/radar" className="back-link">← Back to radar</Link>
+            <Link to="/radar/topics" className="back-link">← Back to topics</Link>
           </div>
         ) : (
           <p className="font-body text-muted-foreground">Couldn&rsquo;t load this topic.</p>
@@ -80,14 +90,7 @@ export default function TopicRoute() {
   }
 
   return (
-    <div className="px-4 lg:px-8 pt-8 pb-20">
-      <Link
-        to="/radar"
-        className="back-link inline-block mb-10"
-      >
-        ← Back to radar
-      </Link>
-
+    <div className="px-4 lg:px-8 pt-10 pb-20">
       <TopicHeader
         topic={t}
         onEdit={() => setEditOpen(true)}

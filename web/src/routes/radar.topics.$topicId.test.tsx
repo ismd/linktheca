@@ -5,6 +5,7 @@ import { delay, http, HttpResponse } from "msw";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { server } from "@/test/setup";
 import { useAuthStore } from "@/features/auth/store";
+import { AppShell } from "@/shared/layout/AppShell";
 import TopicRoute from "./radar.topics.$topicId";
 
 const rawTopic = {
@@ -33,7 +34,7 @@ function renderTopic() {
     <MemoryRouter initialEntries={["/radar/topics/7"]}>
       <QueryClientProvider client={qc}>
         <Routes>
-          <Route path="/radar/topics/:topicId" element={<TopicRoute />} />
+          <Route path="/radar/topics/:topicId" element={<AppShell><TopicRoute /></AppShell>} />
         </Routes>
       </QueryClientProvider>
     </MemoryRouter>,
@@ -71,6 +72,23 @@ beforeEach(() => {
     email: "u@x.co",
     displayName: "U",
     isAdmin: false,
+  });
+});
+
+describe("TopicRoute back link", () => {
+  it("leads to the list of topics, also while the topic loads", async () => {
+    server.use(
+      http.get("/api/radar/topics/7", async () => {
+        await delay("infinite");
+        return HttpResponse.json(rawTopic);
+      }),
+      http.get("/api/radar/matches", () => HttpResponse.json({ items: [], total: 0 })),
+    );
+    renderTopic();
+
+    expect(screen.getByLabelText("Loading topic")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /back to topics/i }))
+      .toHaveAttribute("href", "/radar/topics");
   });
 });
 
