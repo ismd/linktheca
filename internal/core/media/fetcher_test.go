@@ -154,3 +154,44 @@ func TestFetchRejectsNotFound(t *testing.T) {
 	_, err := fetcher.Fetch(context.Background(), srv.URL+"/gone.png")
 	require.Error(t, err)
 }
+
+// serveBytes returns the URL of a server answering every request with body.
+func serveBytes(t *testing.T, body []byte) string {
+	t.Helper()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv.URL
+}
+
+func TestFetchRecognizesAVIF(t *testing.T) {
+	tests := map[string]struct {
+		header string
+		ok     bool
+	}{
+		"major brand":      {"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00mif1avifmiaf", true},
+		"animation":        {"\x00\x00\x00\x18ftypavis\x00\x00\x00\x00msf1miaf", true},
+		"compatible brand": {"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00miafavif", true},
+		"HEIC":             {"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic", false},
+		"past the box":     {"\x00\x00\x00\x14ftypheic\x00\x00\x00\x00mif1avif", false},
+		"truncated":        {"\x00\x00\x00\x1cftypavif", false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			fetcher := media.NewFetcher(t.TempDir(), loopbackClient())
+
+			img, err := fetcher.Fetch(context.Background(), serveBytes(t, []byte(tt.header)))
+			if !tt.ok {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, ".avif", filepath.Ext(img.Filename))
+		})
+	}
+}

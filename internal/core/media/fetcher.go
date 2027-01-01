@@ -17,12 +17,13 @@ import (
 )
 
 var allowedContentTypes = []string{
-	"image/png",
+	"image/avif",
+	"image/gif",
 	"image/jpeg",
+	"image/png",
+	"image/vnd.microsoft.icon",
 	"image/webp",
 	"image/x-icon",
-	"image/vnd.microsoft.icon",
-	"image/gif",
 }
 
 const maxImageSize = 10 * 1024 * 1024 // 10 MB
@@ -142,7 +143,7 @@ func (f *httpFetcher) fetch(ctx context.Context, dir, rawURL, baseName string) (
 		return nil, fmt.Errorf("peek: %w", err)
 	}
 
-	ct := http.DetectContentType(b)
+	ct := detectContentType(b)
 	if !slices.Contains(allowedContentTypes, ct) {
 		return nil, errors.New("mime: unsupported content type")
 	}
